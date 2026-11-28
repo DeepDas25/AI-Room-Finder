@@ -3,7 +3,7 @@
 Test-isolation note (Phase 2C):
     The first two test classes (TestRoomCatalog, TestRoomCatalogTempDB) use
     the production database (data/room_finder.db) in read-only mode.  The
-    count assertions (34 canonical / 35 total) are intentionally coupled to
+    count assertions (36 canonical / 37 total) are intentionally coupled to
     the Phase 2 production dataset and serve as regression guards.
     TestRoomCatalogTempDB creates a fully isolated temporary database for
     structural and requirement tests; no writes touch the production database.
@@ -55,24 +55,24 @@ class TestRoomCatalog(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmpdir.cleanup()
 
-    def test_canonical_catalog_count_is_34(self):
-        """Canonical catalog (canonical_only=True) must return exactly 34 physical venues.
+    def test_canonical_catalog_count_is_36(self):
+        """Canonical catalog (canonical_only=True) must return exactly 36 physical venues.
         
         Intentional production-data regression guard: validates live database integrity.
         """
         catalog = load_room_catalog(canonical_only=True)
-        self.assertEqual(len(catalog), 34)
+        self.assertEqual(len(catalog), 36)
         # Canonical IET Amphitheatre must be present, secondary alias EB-006 (IET) excluded
         self.assertIn("IET Amphitheatre", catalog)
         self.assertNotIn("EB-006 (IET)", catalog)
 
-    def test_metadata_complete_catalog_count_is_35(self):
-        """Full metadata catalog (canonical_only=False) must return exactly 35 records.
+    def test_metadata_complete_catalog_count_is_37(self):
+        """Full metadata catalog (canonical_only=False) must return exactly 37 records.
         
         Intentional production-data regression guard: validates live database integrity.
         """
         catalog = load_room_catalog(canonical_only=False)
-        self.assertEqual(len(catalog), 35)
+        self.assertEqual(len(catalog), 37)
         # Both records must be present in the complete metadata catalog
         self.assertIn("IET Amphitheatre", catalog)
         self.assertIn("EB-006 (IET)", catalog)
