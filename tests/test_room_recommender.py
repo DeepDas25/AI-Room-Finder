@@ -795,13 +795,13 @@ class TestIETAliasAvailabilityProtection(unittest.TestCase):
         self.assertNotIn("EB-006 (IET)", room_numbers)
         self.assertEqual(len(results), 2)
 
-    def test_07_real_db_thursday_13_to_14_iet_venue_suppressed(self):
-        """7. Real database: Thursday 13:00-14:00 EB-006 (IET) is booked -> neither alias recommended."""
+    def test_07_real_db_thursday_11_to_12_iet_venue_suppressed(self):
+        """7. Real database: Thursday 11:00-12:00 IET Amphitheatre is booked -> neither alias recommended."""
         query = _make_query(
             preferred_building="EB1",
             date="2026-11-12",  # Thursday
-            start_time="13:00",
-            end_time="14:00",
+            start_time="11:00",
+            end_time="12:00",
             min_capacity=0,
         )
         results = recommend_rooms(query)

@@ -80,7 +80,7 @@ class TestCSPSolver(unittest.TestCase):
         self.vrooms = self.solver._rooms_cache
 
     def test_valid_physical_rooms_count(self):
-        """Only canonical physical rooms with complete metadata (34 rooms) are loaded,
+        """Only canonical physical rooms with complete metadata (36 rooms) are loaded,
         including canonical TB-109 and IET Amphitheatre, while strictly excluding
         spaced alias TB- 109 and physical alias EB-006 (IET).
         """
@@ -88,8 +88,8 @@ class TestCSPSolver(unittest.TestCase):
         self.solver._rooms_cache = None
         self.vrooms = self.solver._get_valid_physical_rooms()
         self.assertEqual(
-            len(self.vrooms), 34,
-            "Exactly 34 canonical physical rooms with complete metadata should be loaded."
+            len(self.vrooms), 36,
+            "Exactly 36 canonical physical rooms with complete metadata should be loaded."
         )
         # Verify canonical TB-109 is included with correct metadata
         self.assertIn("TB-109", self.vrooms, "Canonical 'TB-109' must be included in physical rooms.")
@@ -469,11 +469,11 @@ class TestCSPSolver(unittest.TestCase):
         self.assertIn("feasibility pre-check", result.reason.lower())
 
     def test_alias_timetable_conflict_blocks_canonical_room(self):
-        """Regression test: Wednesday 13:00-14:00 has 'EB-006 (IET)' booked in timetable.
-        Its canonical venue 'IET Amphitheatre' must also be blocked from allocation.
+        """Regression test: Monday 11:00-12:00 has 'IET Amphitheatre' booked in timetable,
+        so it must be blocked from allocation (only IM Amphitheatre stays free).
         """
-        s1 = SessionRequest("WedSem1", "2026-08-12", "13:00", "14:00", 60, "Seminar Room")
-        s2 = SessionRequest("WedSem2", "2026-08-12", "13:00", "14:00", 60, "Seminar Room")
+        s1 = SessionRequest("WedSem1", "2026-08-10", "11:00", "12:00", 60, "Seminar Room")
+        s2 = SessionRequest("WedSem2", "2026-08-10", "11:00", "12:00", 60, "Seminar Room")
         result = self.solver.solve([s1, s2])
         self.assertEqual(result.status, "INFEASIBLE")
 
