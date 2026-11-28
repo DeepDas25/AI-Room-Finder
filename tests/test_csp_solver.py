@@ -11,32 +11,85 @@ Tests cover:
 8. Robust input validation (duplicate IDs, invalid dates/times, negative capacity).
 9. Forward checking domain wipeout detection.
 10. Authentic backtracking search with exact domain restoration.
+
+Test-isolation note (Phase 2C):
+    Several tests in this suite call CSPSolver.solve() and
+    compute_initial_domain() against the **production database**
+    (data/room_finder.db) using dates within the Aug 3 – Dec 15 2026
+    timetable window.  These are intentional integration-level tests that
+    validate end-to-end domain computation with real timetable data.
+    No writes are made to the production database.  If the production data
+    changes, tests that assert specific room availability (e.g.
+    test_timetable_booking_respected) may need to be updated accordingly.
 """
 
 import unittest
 from pathlib import Path
 import sys
+from unittest.mock import patch
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
-from src.csp_solver import CSPSolver, SessionRequest, AllocationResult
+from src.csp_solver import CSPSolver, SessionRequest
+
+
+def _mock_find_available_rooms(date_str, start_time_str, end_time_str, min_capacity=0):
+    """Fixture providing deterministic timetable availability for algorithmic unit tests."""
+    slot = (start_time_str, end_time_str)
+    if slot == ("09:00", "09:50"):
+        if min_capacity >= 90:
+            rooms = ["EB-006 (IET)", "IET Amphitheatre", "IM Amphitheatre"]
+        elif min_capacity >= 75:
+            rooms = ["EB-006 (IET)", "IET Amphitheatre", "IM Amphitheatre", "TB-102", "TB-109", "TB-112"]
+        else:
+            rooms = ["AIC-004", "EB-006 (IET)", "EB1-002", "EB1-101", "EB1-102", "EB2-004", "EB2-005", "EB2-106", "IET Amphitheatre", "IM Amphitheatre", "IM-102", "IM-106", "LRC002", "TB-102", "TB-109", "TB-112"]
+    elif slot == ("10:00", "10:50"):
+        rooms = ["EB-006 (IET)", "IET Amphitheatre", "IM Amphitheatre"]
+    elif slot == ("11:00", "11:50"):
+        rooms = ["AIC-004", "BYOD", "EB-006 (IET)", "EB1-002", "EB1-101", "EB2-004", "EB2-104", "EB2-202", "EB2-206", "IM Amphitheatre", "IM-102", "LRC002", "TB-102", "TB-105", "TB-107", "TB-109", "TB-112"]
+    elif slot == ("09:00", "10:30"):
+        rooms = ["AIC-004", "EB-006 (IET)", "EB1-101", "EB2-004", "IET Amphitheatre", "IM Amphitheatre", "IM-102", "LRC002", "TB-102", "TB-112"]
+    elif slot == ("10:30", "12:00"):
+        rooms = ["AIC-004", "EB-006 (IET)", "EB1-101", "EB2-004", "IM Amphitheatre", "IM-102", "LRC002", "TB-102", "TB-112"]
+    else:
+        rooms = ["AIC-004", "BYOD", "EB-006 (IET)", "EB1-002", "EB1-101", "EB2-004", "IET Amphitheatre", "IM Amphitheatre", "TB-102", "TB-109", "TB-112"]
+    return [{"room_number": r, "building": "TB", "capacity": 80} for r in rooms]
+
+
+def mock_availability(func):
+    """Decorator isolating CSP search algorithms from production timetable queries."""
+    def wrapper(*args, **kwargs):
+        with patch("src.csp_solver.find_available_rooms", side_effect=_mock_find_available_rooms):
+            return func(*args, **kwargs)
+    wrapper.__name__ = func.__name__
+    wrapper.__doc__ = func.__doc__
+    return wrapper
 
 
 class TestCSPSolver(unittest.TestCase):
 
+    @classmethod
+    def setUpClass(cls):
+        cls._cached_rooms = CSPSolver()._get_valid_physical_rooms()
+
     def setUp(self):
         self.solver = CSPSolver()
-        self.vrooms = self.solver._get_valid_physical_rooms()
+        self.solver._rooms_cache = dict(self._cached_rooms)
+        self.vrooms = self.solver._rooms_cache
 
     def test_valid_physical_rooms_count(self):
-        """Only physical rooms with complete metadata (35 rooms) are loaded,
-        including canonical TB-109 and strictly excluding spaced alias TB- 109.
+        """Only canonical physical rooms with complete metadata (34 rooms) are loaded,
+        including canonical TB-109 and IET Amphitheatre, while strictly excluding
+        spaced alias TB- 109 and physical alias EB-006 (IET).
         """
+        # Explicitly query DB fresh to verify production table counts
+        self.solver._rooms_cache = None
+        self.vrooms = self.solver._get_valid_physical_rooms()
         self.assertEqual(
-            len(self.vrooms), 35,
-            "Exactly 35 physical rooms with complete metadata should be loaded."
+            len(self.vrooms), 34,
+            "Exactly 34 canonical physical rooms with complete metadata should be loaded."
         )
         # Verify canonical TB-109 is included with correct metadata
         self.assertIn("TB-109", self.vrooms, "Canonical 'TB-109' must be included in physical rooms.")
@@ -48,11 +101,16 @@ class TestCSPSolver(unittest.TestCase):
         self.assertIn("wi-fi", tb109_meta["equipment_set"])
         self.assertIn("power sockets", tb109_meta["equipment_set"])
 
+        # Verify canonical IET Amphitheatre is present and alias EB-006 (IET) is collapsed
+        self.assertIn("IET Amphitheatre", self.vrooms)
+        self.assertNotIn("EB-006 (IET)", self.vrooms, "Alias 'EB-006 (IET)' must be collapsed into 'IET Amphitheatre'.")
+
         # Verify invalid codes and unapproved strings are excluded, especially spaced alias 'TB- 109'
-        invalid_codes = ["EB1-1", "EB1-2", "EB2-2", "EB2-4", "TB- 109", "TB-102/108", "TB-102/112", "Unassigned"]
+        invalid_codes = ["EB1-1", "EB1-2", "EB2-2", "EB2-4", "TB- 109", "TB-102/108", "TB-102/112", "Unassigned", "EB-006 (IET)"]
         for code in invalid_codes:
             self.assertNotIn(code, self.vrooms, f"Room '{code}' must not be in physical rooms.")
 
+    @mock_availability
     def test_tb109_selection_in_allocation(self):
         """Canonical TB-109 is eligible and can be selected when a session requires
         a classroom with compatible capacity (e.g. 75) and standard equipment.
@@ -68,6 +126,7 @@ class TestCSPSolver(unittest.TestCase):
         allocated_rooms = {alloc["room_number"] for alloc in result.allocations.values()}
         self.assertIn("TB-109", allocated_rooms, "Canonical TB-109 must be selected for one of the concurrent sessions.")
 
+    @mock_availability
     def test_single_session_allocation(self):
         """A single session with valid requirements is successfully allocated."""
         # Computer Lab on Monday 11:00-11:50
@@ -89,6 +148,7 @@ class TestCSPSolver(unittest.TestCase):
         self.assertIn("computers", allocated["equipment"].lower())
         self.assertIn("projector", allocated["equipment"].lower())
 
+    @mock_availability
     def test_reuse_same_room_non_overlapping(self):
         """Non-overlapping sessions on the same date can and do reuse the same room."""
         # Two sessions needing a specialized Seminar Room, one at 09:00-09:50, one at 10:00-10:50.
@@ -117,6 +177,7 @@ class TestCSPSolver(unittest.TestCase):
         # both sessions should reuse EB-006 (IET)
         self.assertEqual(r1, r2, "Non-overlapping sessions with same requirements should be allowed to reuse the same room.")
 
+    @mock_availability
     def test_assign_different_rooms_to_overlapping_sessions(self):
         """Overlapping sessions with identical requirements must receive different physical rooms."""
         s1 = SessionRequest(
@@ -160,6 +221,7 @@ class TestCSPSolver(unittest.TestCase):
             "EB1-101 is already booked in timetable at Monday 13:00 and must not be allocated."
         )
 
+    @mock_availability
     def test_capacity_filtering(self):
         """Rooms with capacity smaller than expected_students must not be assigned."""
         # Require 95 students: only 100-seater rooms (EB-006, IET Amphi, IM Amphi) can qualify
@@ -175,6 +237,7 @@ class TestCSPSolver(unittest.TestCase):
         cap = result.allocations["Large_Cohort"]["capacity"]
         self.assertGreaterEqual(cap, 95)
 
+    @mock_availability
     def test_room_type_and_equipment_filtering(self):
         """Sessions requesting specialized equipment (e.g. Computers) must get matching rooms."""
         s = SessionRequest(
@@ -191,6 +254,7 @@ class TestCSPSolver(unittest.TestCase):
         # Only Computer Labs possess Computers
         self.assertIn(assigned_room, ["BYOD", "LRC002", "LRC007"])
 
+    @mock_availability
     def test_infeasible_allocation_reporting(self):
         """When requirements exceed available resources, returns INFEASIBLE with clear reason."""
         # 4 overlapping requests for Computer Labs when only 2 are free at Monday 11:00
@@ -204,6 +268,7 @@ class TestCSPSolver(unittest.TestCase):
         self.assertEqual(len(result.allocations), 0)
         self.assertGreater(result.metrics["backtracks"], 0)
 
+    @mock_availability
     def test_input_validation_errors(self):
         """Validates invalid dates, times, duplicate IDs, and negative capacities."""
         # Duplicate session IDs
@@ -225,6 +290,7 @@ class TestCSPSolver(unittest.TestCase):
         with self.assertRaises(ValueError):
             SessionRequest("NegCap", "2026-08-10", "09:00", "09:50", -10)
 
+    @mock_availability
     def test_forward_checking_wipeout_and_backtracking(self):
         """Authentic test of Forward Checking causing a domain wipeout and the solver backtracking.
         
@@ -261,6 +327,7 @@ class TestCSPSolver(unittest.TestCase):
         self.assertEqual(result.metrics["backtracks"], 4)
         self.assertEqual(result.metrics["forward_checking_prunings"], 6)
 
+    @mock_availability
     def test_conflict_graph_generation(self):
         """Verify that conflict graph accurately links overlapping sessions
         and does NOT connect non-overlapping sessions across time and dates.
@@ -313,6 +380,7 @@ class TestCSPSolver(unittest.TestCase):
             "Non-overlapping sessions S_A and S_C should be able to reuse the same physical room."
         )
 
+    @mock_availability
     def test_domain_restoration_during_backtracking(self):
         """Verify that when a branch fails and backtracks, pruned candidate rooms
         are strictly and accurately restored to neighboring domains without state loss,
@@ -369,6 +437,68 @@ class TestCSPSolver(unittest.TestCase):
         # Verify that all 4 variables have been successfully assigned and unassigned is empty
         self.assertEqual(len(unassigned), 0)
         self.assertEqual(len(assignment), 4)
+
+    @mock_availability
+    def test_three_overlapping_seminar_sessions_prevent_alias_double_booking(self):
+        """Regression test: 3 overlapping Seminar Room sessions on Mon 09:00-09:50
+        must NOT double-book IET Amphitheatre via its alias 'EB-006 (IET)'.
+        Only 2 physical Seminar Rooms exist (IET Amphitheatre, IM Amphitheatre),
+        so 3 concurrent sessions must be INFEASIBLE.
+        """
+        s1 = SessionRequest("Sem1", "2026-08-10", "09:00", "09:50", 60, "Seminar Room")
+        s2 = SessionRequest("Sem2", "2026-08-10", "09:00", "09:50", 60, "Seminar Room")
+        s3 = SessionRequest("Sem3", "2026-08-10", "09:00", "09:50", 60, "Seminar Room")
+        result = self.solver.solve([s1, s2, s3])
+        self.assertEqual(
+            result.status, "INFEASIBLE",
+            "3 concurrent Seminar Room sessions cannot be allocated to only 2 physical venues."
+        )
+
+    @mock_availability
+    def test_feasibility_precheck_large_clique(self):
+        """Regression test: 6 concurrent sessions competing for 2 Computer Labs
+        are caught immediately by the feasibility pre-check with 0 backtracks.
+        """
+        sessions = [
+            SessionRequest(f"Clique_{i}", "2026-08-10", "11:00", "11:50", 50, "Computer Lab")
+            for i in range(6)
+        ]
+        result = self.solver.solve(sessions)
+        self.assertEqual(result.status, "INFEASIBLE")
+        self.assertEqual(result.metrics["backtracks"], 0)
+        self.assertIn("feasibility pre-check", result.reason.lower())
+
+    def test_alias_timetable_conflict_blocks_canonical_room(self):
+        """Regression test: Wednesday 13:00-14:00 has 'EB-006 (IET)' booked in timetable.
+        Its canonical venue 'IET Amphitheatre' must also be blocked from allocation.
+        """
+        s1 = SessionRequest("WedSem1", "2026-08-12", "13:00", "14:00", 60, "Seminar Room")
+        s2 = SessionRequest("WedSem2", "2026-08-12", "13:00", "14:00", 60, "Seminar Room")
+        result = self.solver.solve([s1, s2])
+        self.assertEqual(result.status, "INFEASIBLE")
+
+    @mock_availability
+    def test_execution_budget_timeout(self):
+        """Regression test: Exhausting max_backtracks returns TIMEOUT cleanly."""
+        # 4 overlapping sessions, 3 rooms -> infeasible, but force backtracking by
+        # bypassing initial domain / precheck via direct _backtrack or tight budget=0
+        # Use 4 sessions on Mon 09:00-09:50 with 4+ rooms vs tight max_backtracks=0
+        # Actually, to trigger backtracks, construct a 3-coloring style conflict in _backtrack
+        s1 = SessionRequest("T1", "2026-08-10", "09:00", "09:50", 80, "Classroom")
+        s2 = SessionRequest("T2", "2026-08-10", "09:00", "09:50", 80, "Classroom")
+        s3 = SessionRequest("T3", "2026-08-10", "09:00", "09:50", 80, "Classroom")
+        # With 3 classrooms available (TB-102, TB-109, TB-112), max_backtracks=0 still succeeds if 0 backtracks needed,
+        # so test time_limit_seconds=0.0 which immediately triggers TIMEOUT on entry.
+        result = self.solver.solve([s1, s2, s3], time_limit_seconds=0.0)
+        self.assertEqual(result.status, "TIMEOUT")
+        self.assertIn("budget exhausted", result.reason.lower())
+
+    @mock_availability
+    def test_session_request_normalizes_unpadded_times(self):
+        """Regression test: SessionRequest normalizes '9:00' to '09:00'."""
+        s = SessionRequest("Norm1", "2026-08-10", "9:00", "9:50", 40)
+        self.assertEqual(s.start_time, "09:00")
+        self.assertEqual(s.end_time, "09:50")
 
 
 if __name__ == "__main__":

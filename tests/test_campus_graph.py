@@ -13,7 +13,6 @@ if str(BASE_DIR) not in sys.path:
 from src.campus_graph import (
     CAMPUS_GRAPH,
     CAMPUS_BUILDINGS,
-    MIN_EDGE_WEIGHT,
     heuristic,
     _min_hops,
 )

@@ -8,14 +8,15 @@ import datetime
 import pathlib
 import sys
 import unittest
+from unittest.mock import patch
 
 BASE_DIR = pathlib.Path(__file__).resolve().parent.parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
+from src.room_recommender import RecommendedRoom
 from src.nlp_assistant import (
     process_natural_language_request,
-    NLPResponse,
     _extract_capacity,
     _extract_room_type,
     _extract_equipment,
@@ -36,8 +37,21 @@ class TestNLPAssistant(unittest.TestCase):
     # 1. Core Chatbot Behaviors
     # -----------------------------------------------------------------------
 
-    def test_behavior_a_general_search_now(self):
+    @patch("src.nlp_assistant.recommend_rooms")
+    def test_behavior_a_general_search_now(self, mock_rec):
         """A. General search: 'Find an empty room now.' -> all buildings, 60m window."""
+        mock_rec.return_value = [
+            RecommendedRoom(
+                room_number="EB1-101",
+                building="Engineering Block (EB)",
+                campus_node="EB1",
+                capacity=50,
+                room_type="Classroom",
+                equipment="AC",
+                walking_distance=None,
+                walking_route=None,
+            )
+        ]
         res = process_natural_language_request("Find an empty room now.", reference_now=self.ref_now)
         self.assertEqual(res.status, "SUCCESS")
         self.assertIsNotNone(res.query)
@@ -52,8 +66,21 @@ class TestNLPAssistant(unittest.TestCase):
         # All walking_distance must be None (no distance bias)
         self.assertTrue(all(r.walking_distance is None for r in res.recommendations))
 
-    def test_behavior_b_specific_building(self):
+    @patch("src.nlp_assistant.recommend_rooms")
+    def test_behavior_b_specific_building(self, mock_rec):
         """B. Specific building: 'Find an empty room in EB2.' -> filter_building='EB2'."""
+        mock_rec.return_value = [
+            RecommendedRoom(
+                room_number="EB2-101",
+                building="Engineering Block 2",
+                campus_node="EB2",
+                capacity=50,
+                room_type="Classroom",
+                equipment="AC",
+                walking_distance=None,
+                walking_route=None,
+            )
+        ]
         res = process_natural_language_request("Find an empty room in EB2.", reference_now=self.ref_now)
         self.assertEqual(res.status, "SUCCESS")
         self.assertIsNotNone(res.query)
@@ -76,8 +103,31 @@ class TestNLPAssistant(unittest.TestCase):
             self.assertEqual(res.options, ["EB1", "EB2", "IM", "TB"])
             self.assertEqual(res.recommendations, [])
 
-    def test_behavior_d_nearby_search(self):
+    @patch("src.nlp_assistant.recommend_rooms")
+    def test_behavior_d_nearby_search(self, mock_rec):
         """D. Nearby search: 'Find an empty room near EB2.' -> preferred_building='EB2', all buildings."""
+        mock_rec.return_value = [
+            RecommendedRoom(
+                room_number="EB2-101",
+                building="Engineering Block 2",
+                campus_node="EB2",
+                capacity=50,
+                room_type="Classroom",
+                equipment="AC",
+                walking_distance=0.0,
+                walking_route=["EB2"],
+            ),
+            RecommendedRoom(
+                room_number="EB1-101",
+                building="Engineering Block 1",
+                campus_node="EB1",
+                capacity=50,
+                room_type="Classroom",
+                equipment="AC",
+                walking_distance=15.0,
+                walking_route=["EB2", "EB1"],
+            ),
+        ]
         res = process_natural_language_request("Find an empty room near EB2.", reference_now=self.ref_now)
         self.assertEqual(res.status, "SUCCESS")
         self.assertIsNotNone(res.query)
@@ -91,8 +141,21 @@ class TestNLPAssistant(unittest.TestCase):
         dists = [r.walking_distance for r in res.recommendations if r.walking_distance is not None]
         self.assertEqual(dists, sorted(dists))
 
-    def test_behavior_e_detailed_search(self):
+    @patch("src.nlp_assistant.recommend_rooms")
+    def test_behavior_e_detailed_search(self, mock_rec):
         """E. Detailed search: classroom, 40 students, in EB2, tomorrow 2 to 3, with projector."""
+        mock_rec.return_value = [
+            RecommendedRoom(
+                room_number="EB2-101",
+                building="Engineering Block 2",
+                campus_node="EB2",
+                capacity=50,
+                room_type="Classroom",
+                equipment="Projector, AC",
+                walking_distance=None,
+                walking_route=None,
+            )
+        ]
         text = "Find a classroom for 40 students in EB2 tomorrow from 2 to 3 with a projector."
         res = process_natural_language_request(text, reference_now=self.ref_now)
         self.assertEqual(res.status, "SUCCESS")
@@ -336,6 +399,51 @@ class TestNLPAssistant(unittest.TestCase):
             self.assertEqual(r.room_type, "Classroom")
             self.assertGreaterEqual(r.capacity, 60)
             self.assertIn("Smartboard", r.equipment)
+
+    # -----------------------------------------------------------------------
+    # 10. Date Parsing Regression Tests
+    # -----------------------------------------------------------------------
+
+    @patch("src.nlp_assistant.recommend_rooms", return_value=[])
+    def test_hyphenated_date_not_parsed_as_time_range(self, mock_rec):
+        """Regression test: '2026-12-01' must not be parsed as a time range."""
+        res = process_natural_language_request(
+            "Find a room on 2026-12-01 at 10 AM in EB2",
+            reference_now=self.ref_now,
+        )
+        self.assertEqual(res.status, "SUCCESS", msg=f"Error: {res.error_message}")
+        self.assertEqual(res.query.date, "2026-12-01")
+        self.assertEqual(res.query.start_time, "10:00")
+
+    @patch("src.nlp_assistant.recommend_rooms", return_value=[])
+    def test_date_appearing_after_other_query_info(self, mock_rec):
+        """Regression test: date appearing after capacity, time, and building."""
+        res = process_natural_language_request(
+            "Find a room for 40 students in EB2 from 2 to 3 on 2026-12-01",
+            reference_now=self.ref_now,
+        )
+        self.assertEqual(res.status, "SUCCESS", msg=f"Error: {res.error_message}")
+        self.assertEqual(res.query.date, "2026-12-01")
+        self.assertEqual(res.query.start_time, "14:00")
+        self.assertEqual(res.query.end_time, "15:00")
+        self.assertEqual(res.query.filter_building, "EB2")
+        self.assertEqual(res.query.min_capacity, 40)
+
+    def test_unsupported_date_expressions_not_silently_treated_as_today(self):
+        """Regression test: unsupported date expressions return ERROR instead of today."""
+        unsupported_queries = [
+            "Find a room next week at 10 AM",
+            "Find a room yesterday at 10 AM",
+            "Find a room on 2026.12.01 at 10 AM",
+            "Find a room on 12/01 at 10 AM",
+            "Find a room in December at 10 AM",
+        ]
+        for q in unsupported_queries:
+            res = process_natural_language_request(q, reference_now=self.ref_now)
+            self.assertEqual(
+                res.status, "ERROR",
+                msg=f"Unsupported date query '{q}' should return ERROR, got {res.status} (date={getattr(res.query, 'date', None)})",
+            )
 
 
 if __name__ == "__main__":

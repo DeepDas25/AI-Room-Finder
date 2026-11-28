@@ -6,7 +6,7 @@
 import pathlib
 import sqlite3
 
-BASE_DIR = pathlib.Path(r"C:/Users/deepa/OneDrive/Desktop/AI_project")
+BASE_DIR = pathlib.Path(__file__).resolve().parent.parent
 DB_PATH = BASE_DIR / "data" / "room_finder.db"
 
 def main():

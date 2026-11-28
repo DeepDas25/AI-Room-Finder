@@ -22,7 +22,7 @@ No database records are modified at any point.
 
 import pathlib
 import unittest
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 
 BASE_DIR = pathlib.Path(__file__).resolve().parent.parent
 import sys
@@ -31,7 +31,6 @@ if str(BASE_DIR) not in sys.path:
 
 from src.room_recommender import (
     RecommendationQuery,
-    RecommendedRoom,
     recommend_rooms,
     _validate_query,
 )

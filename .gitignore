@@ -26,3 +26,7 @@ data/backup/
 # OS files
 .DS_Store
 Thumbs.db
+
+# Agent configs and local agent runtimes
+.agents/
+

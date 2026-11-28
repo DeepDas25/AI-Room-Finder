@@ -1,4 +1,12 @@
-"""Tests for the room metadata columns and CSV export."""
+"""Tests for the room metadata columns and CSV export.
+
+Test-isolation note (Phase 2C):
+    This suite opens the production database (data/room_finder.db) in
+    read-only mode to verify row counts, schema columns, and data integrity.
+    No writes are made.  The row-count assertions (e.g. 45 rooms, 856
+    timetable entries) are intentionally coupled to the Phase 2 production
+    dataset and serve as regression guards against accidental data mutation.
+"""
 
 import csv
 import pathlib
@@ -10,7 +18,7 @@ import unittest
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DB_PATH = PROJECT_ROOT / "data" / "room_finder.db"
 CSV_PATH = PROJECT_ROOT / "data" / "rooms_metadata_template.csv"
-SCRIPT_PATH = PROJECT_ROOT / "src" / "export_rooms_template.py"
+SCRIPT_PATH = PROJECT_ROOT / "tools" / "export_rooms_template.py"
 
 
 class TestRoomMetadata(unittest.TestCase):
@@ -97,27 +105,34 @@ class TestRoomMetadata(unittest.TestCase):
         )
 
     def test_csv_template_generated(self):
-        """Running export_rooms_template.py should produce a CSV with correct header and row count."""
-        result = subprocess.run(
-            [sys.executable, str(SCRIPT_PATH)],
-            capture_output=True, text=True
-        )
-        self.assertEqual(
-            result.returncode, 0,
-            f"export_rooms_template.py failed:\n{result.stderr}"
-        )
-        self.assertTrue(CSV_PATH.is_file(), "CSV template file should exist after running script.")
-        with open(CSV_PATH, newline="", encoding="utf-8") as f:
-            reader = csv.reader(f)
-            header = next(reader)
-        expected = ["room_id", "room_number", "building", "capacity", "room_type", "equipment", "notes"]
-        self.assertEqual(header, expected, "CSV header should match expected columns.")
-        # Row count must equal total rooms in DB
-        self.cur.execute("SELECT COUNT(*) FROM rooms")
-        (db_count,) = self.cur.fetchone()
-        with open(CSV_PATH, newline="", encoding="utf-8") as f:
-            csv_rows = sum(1 for _ in csv.reader(f)) - 1  # subtract header
-        self.assertEqual(csv_rows, db_count, "CSV row count should match rooms table count.")
+        """Running export_rooms_template.py should produce a CSV with correct header and row count.
+        
+        Isolates execution to a temporary directory so the tracked repository file
+        data/rooms_metadata_template.csv is never overwritten.
+        """
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            temp_csv = pathlib.Path(tmpdir) / "test_template.csv"
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), str(temp_csv)],
+                capture_output=True, text=True
+            )
+            self.assertEqual(
+                result.returncode, 0,
+                f"export_rooms_template.py failed:\n{result.stderr}"
+            )
+            self.assertTrue(temp_csv.is_file(), "CSV template file should exist after running script.")
+            with open(temp_csv, newline="", encoding="utf-8") as f:
+                reader = csv.reader(f)
+                header = next(reader)
+            expected = ["room_id", "room_number", "building", "capacity", "room_type", "equipment", "notes"]
+            self.assertEqual(header, expected, "CSV header should match expected columns.")
+            # Row count must equal total rooms in DB
+            self.cur.execute("SELECT COUNT(*) FROM rooms")
+            (db_count,) = self.cur.fetchone()
+            with open(temp_csv, newline="", encoding="utf-8") as f:
+                csv_rows = sum(1 for _ in csv.reader(f)) - 1  # subtract header
+            self.assertEqual(csv_rows, db_count, "CSV row count should match rooms table count.")
 
 
 if __name__ == "__main__":

@@ -41,27 +41,35 @@ def get_connection(db_path: Path = DEFAULT_DB_PATH) -> sqlite3.Connection:
 
 def init_database(db_path: Path = DEFAULT_DB_PATH) -> None:
     """
-    Initializes the database schema by creating required tables if they do not exist:
-    1. rooms: Stores unique room records and capacities.
-    2. timetable_entries: Stores individual class schedule slots linked to rooms.
-    3. source_files: Tracks metadata for timetable files ingested into the system.
+    Initializes the database schema by creating required tables if they do not exist.
+
+    The schema is kept in sync with the production database (created by
+    import_rooms_metadata.py and import_to_db.py).  Columns that were added
+    during data-import phases (room_type, equipment, notes on rooms;
+    effective_start_date, effective_end_date, schedule_type, duration_minutes,
+    notes, needs_verification, verification_reason, is_alternate_venue on
+    timetable_entries) are included here so that a fresh database created with
+    this function is immediately compatible with all application queries.
     """
     print(f"Connecting to database at: {db_path}")
     conn = get_connection(db_path)
     cursor = conn.cursor()
 
-    # 1. Create 'rooms' table
+    # 1. Create 'rooms' table (matches production schema)
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS rooms (
         room_id INTEGER PRIMARY KEY AUTOINCREMENT,
         room_number TEXT UNIQUE NOT NULL,
         building TEXT NOT NULL,
-        capacity INTEGER
+        capacity INTEGER,
+        room_type TEXT,
+        equipment TEXT,
+        notes TEXT
     );
     """)
 
-    # 2. Create 'timetable_entries' table
-    # Note: 'room_number' references 'rooms(room_number)' as a foreign key.
+    # 2. Create 'timetable_entries' table (matches production schema)
+    # Includes all columns added during the multi-phase data import process.
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS timetable_entries (
         entry_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -74,6 +82,14 @@ def init_database(db_path: Path = DEFAULT_DB_PATH) -> None:
         start_time TEXT,
         end_time TEXT,
         source_file TEXT,
+        effective_start_date TEXT,
+        effective_end_date TEXT,
+        schedule_type TEXT,
+        duration_minutes INTEGER,
+        notes TEXT,
+        needs_verification INTEGER,
+        verification_reason TEXT,
+        is_alternate_venue INTEGER,
         FOREIGN KEY (room_number) REFERENCES rooms(room_number)
             ON UPDATE CASCADE
             ON DELETE CASCADE

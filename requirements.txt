@@ -1,0 +1,5 @@
+# Data extraction & validation dependencies (PDF / CSV ingestion)
+# Note: All core runtime engines (availability, A*, recommender, NLP, CSP, database)
+# use Python standard library only.
+pdfplumber==0.11.10
+pandas==2.2.2

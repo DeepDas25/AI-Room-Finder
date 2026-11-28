@@ -28,6 +28,9 @@ from typing import List, Dict, Any
 BASE_DIR = pathlib.Path(__file__).resolve().parent.parent
 DB_PATH = BASE_DIR / "data" / "room_finder.db"
 
+# Import centralized placeholder exclusions
+from src.room_metadata import EXCLUDED_PLACEHOLDER_ROOMS as _EXCLUDED_PLACEHOLDER_ROOMS
+
 # ---------------------------------------------------------------------------
 # Helper functions
 # ---------------------------------------------------------------------------
@@ -88,6 +91,12 @@ def find_available_rooms(
     if min_capacity < 0:
         raise ValueError("min_capacity cannot be negative")
 
+    # Normalize to zero-padded HH:MM for correct lexicographic SQL comparison.
+    # Raw inputs such as "9:00" compare incorrectly against DB strings like "09:00"
+    # because "9:00" > "09:00" in ASCII order, causing real conflicts to be missed.
+    norm_start = start_time.strftime("%H:%M")
+    norm_end   = end_time.strftime("%H:%M")
+
     weekday = _weekday_name(request_date)
 
     # -------------------------------------------------------------------
@@ -98,17 +107,21 @@ def find_available_rooms(
     cur = conn.cursor()
 
     # -------------------------------------------------------------------
-    # Base room query – apply capacity filter when possible
+    # Base room query – exclude placeholder/non-physical rooms and apply
+    # capacity filter when possible.
     # -------------------------------------------------------------------
+    placeholders_sql = ", ".join("?" for _ in _EXCLUDED_PLACEHOLDER_ROOMS)
     capacity_clause = ""
-    params: List[Any] = []
+    params: List[Any] = list(_EXCLUDED_PLACEHOLDER_ROOMS)
     if min_capacity > 0:
         capacity_clause = "AND (capacity IS NOT NULL AND capacity >= ?)"
         params.append(min_capacity)
     room_query = f"""
         SELECT room_number, building, capacity
         FROM rooms
-        WHERE 1=1 {capacity_clause}
+        WHERE room_number NOT IN ({placeholders_sql})
+          AND LOWER(TRIM(building)) != 'unassigned'
+          {capacity_clause}
     """
     cur.execute(room_query, params)
     all_rooms = [dict(row) for row in cur.fetchall()]
@@ -140,8 +153,8 @@ def find_available_rooms(
                 request_date.isoformat(),
                 request_date.isoformat(),
                 weekday,
-                start_time_str,
-                end_time_str,
+                norm_start,
+                norm_end,
             ),
         )
         conflict = cur.fetchone()

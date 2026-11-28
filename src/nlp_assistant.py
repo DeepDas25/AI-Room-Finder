@@ -15,7 +15,6 @@ E. Detailed search -> room type, capacity, date, times, equipment.
 """
 
 from dataclasses import dataclass, field
-import calendar
 import datetime
 import re
 from typing import Optional, List, Dict, Any, Tuple
@@ -26,6 +25,7 @@ from src.room_recommender import (
     recommend_rooms,
     VALID_CAMPUS_NODES,
 )
+from src.room_catalog import check_date_coverage, get_data_coverage, UNMAPPED_COMPUTER_LABS
 
 
 @dataclass
@@ -38,6 +38,7 @@ class NLPResponse:
     options: List[str] = field(default_factory=list)
     parsed_slots: Dict[str, Any] = field(default_factory=dict)
     error_message: Optional[str] = None
+    warnings: List[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -262,6 +263,37 @@ def _extract_date(text: str, ref_now: datetime.datetime) -> Tuple[str, str]:
             raise ValueError(f"Invalid date '{month_first_pat.group(0)}': {exc}")
         return valid_date.strftime("%Y-%m-%d"), month_first_pat.group(0)
 
+    # Reject unsupported or ambiguous date expressions rather than silently
+    # falling back to today's date.
+    unsupported_rel = re.search(
+        r"\b(?:yesterday|day\s+after\s+tomorrow|last\s+(?:week|month|year|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)|next\s+(?:week|month|year)|this\s+(?:week|month|weekend)|in\s+\d+\s+(?:days?|weeks?|months?))\b",
+        clean_text,
+    )
+    if unsupported_rel:
+        raise ValueError(
+            f"Unsupported date expression '{unsupported_rel.group(0)}'. "
+            "Please specify a concrete date (e.g. 'today', 'tomorrow', 'Monday', or 'YYYY-MM-DD')."
+        )
+
+    unsupported_fmt = re.search(
+        r"\b\d{4}\.\d{1,2}\.\d{1,2}\b|\b\d{1,2}\.\d{1,2}\.\d{2,4}\b|\b\d{1,2}[-/]\d{1,2}[-/]\d{2}\b|\bon\s+\d{1,2}[-/]\d{1,2}\b",
+        clean_text,
+    )
+    if unsupported_fmt:
+        raise ValueError(
+            f"Unsupported or ambiguous date format '{unsupported_fmt.group(0)}'. "
+            "Please use YYYY-MM-DD, DD/MM/YYYY, or a month name (e.g. '15 December 2026')."
+        )
+
+    month_only = re.search(
+        r"\b(?:on|in|for)\s+(" + "|".join(_MONTHS.keys()) + r")\b",
+        clean_text,
+    )
+    if month_only:
+        raise ValueError(
+            f"Incomplete date '{month_only.group(0)}': please include a day of the month."
+        )
+
     return ref_now.date().strftime("%Y-%m-%d"), "today"
 
 
@@ -368,13 +400,27 @@ def _extract_times(text: str, ref_now: datetime.datetime) -> Tuple[str, str]:
     """
     clean = text.lower()
 
+    # Remove ISO-format dates (YYYY-MM-DD and DD/MM/YYYY) from the text before
+    # attempting time-range extraction.  Without this, a query such as
+    # "Find a room on 2026-12-01 at 10 AM" is misread: the range pattern matches
+    # "2026" (as t1) and "12" (as t2), producing hour=26 which is out of range.
+    # Stripping the date string first prevents the false match.
+    clean_for_time = re.sub(
+        r"\b\d{4}[-/]\d{1,2}[-/]\d{1,2}\b"   # ISO or DD/MM/YYYY with 4-digit year
+        r"|\b\d{1,2}[-/]\d{1,2}[-/]\d{4}\b",  # DMY with 4-digit year
+        " ",
+        clean,
+    )
+
     # 1. Extract and validate duration if present
-    duration_delta, explicit_duration = _extract_duration(clean)
+    duration_delta, explicit_duration = _extract_duration(clean_for_time)
 
     # 2. Check for time range pattern ("from 2 to 3", "2 to 3", "from 15 to 10")
+    # The pattern is applied to clean_for_time (date strings already removed) so
+    # hyphen-separated date components cannot be misidentified as time ranges.
     range_pat = re.search(
         r"(?:from\s+)?(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\s*(?:to|–|-)\s*(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\b(?!\s*(?:students?|people|seats?|attendees?|persons?))",
-        clean,
+        clean_for_time,
     )
     if range_pat:
         t1_raw = range_pat.group(1).strip()
@@ -406,13 +452,14 @@ def _extract_times(text: str, ref_now: datetime.datetime) -> Tuple[str, str]:
         return f"{h1:02d}:{m1:02d}", f"{h2:02d}:{m2:02d}"
 
     # 3. Check for single start time with "at" or explicit time formatting
+    # Applied to the original clean text so "at 10 AM" after a date still matches.
     single_at = re.search(
         r"\bat\s+(\d{1,2}(?::\d{2})?(?:\s*(?:am|pm))?)\b(?!\s*(?:students?|people|seats?|attendees?|persons?|capacity))",
         clean,
     )
     explicit_time = re.search(
         r"\b(\d{1,2}:\d{2}(?:\s*(?:am|pm))?|\d{1,2}\s*(?:am|pm))\b(?!\s*(?:students?|people|seats?|attendees?|persons?))",
-        clean,
+        clean_for_time,
     )
 
     time_token = None
@@ -566,10 +613,30 @@ def process_natural_language_request(
             error_message=f"Recommender error: {exc}",
         )
 
+    # Collect data-coverage warnings for the caller
+    nlp_warnings: List[str] = []
+
+    # 1. Date outside timetable coverage period
+    cov_warning = check_date_coverage(date_str)
+    if cov_warning:
+        nlp_warnings.append(cov_warning)
+
+    # 2. LRC computer labs silently excluded when include_unmapped_buildings=False
+    if not include_unmapped_buildings:
+        coverage = get_data_coverage()
+        lrc_labs = coverage["unmapped_computer_labs"]
+        if lrc_labs:
+            nlp_warnings.append(
+                f"The following computer lab(s) could not be distance-ranked and were "
+                f"excluded from results: {', '.join(lrc_labs)}. "
+                "Re-query with include_unmapped_buildings=True to include them."
+            )
+
     return NLPResponse(
         status="SUCCESS",
         query=query,
         recommendations=recommendations,
         parsed_slots=parsed_slots,
+        warnings=nlp_warnings,
     )
 

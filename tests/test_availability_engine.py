@@ -12,7 +12,6 @@ Test dates are chosen based on ACTUAL timetable data verified from the DB.
 - LRC002 has no Monday entries at all.
 """
 import unittest
-import datetime
 from pathlib import Path
 
 import sys
@@ -88,6 +87,47 @@ class TestAvailabilityEngine(unittest.TestCase):
             "BYOD", room_numbers,
             "BYOD should be free on Monday 11:00-11:30 (no timetable entry for that slot)."
         )
+
+    def test_unpadded_time_normalization(self):
+        """Regression test: '9:00' and '09:00' must return identical available rooms."""
+        rooms_unpadded = find_available_rooms("2026-08-10", "9:00", "10:00", 0)
+        rooms_padded = find_available_rooms("2026-08-10", "09:00", "10:00", 0)
+        self.assertEqual(
+            [r["room_number"] for r in rooms_unpadded],
+            [r["room_number"] for r in rooms_padded],
+            "Unpadded '9:00' must produce identical availability results to '09:00'.",
+        )
+
+    def test_placeholder_rooms_excluded(self):
+        """Regression test: placeholder/non-physical rooms must never be returned."""
+        rooms = find_available_rooms("2026-08-10", "09:00", "10:00", 0)
+        room_numbers = {r["room_number"] for r in rooms}
+        placeholders = {
+            "Unassigned", "Unspecified / TBD", "EB1-1", "EB1-2", "EB2-2", "EB2-4",
+            "IET Amphi / IM Amphi", "TB- 109", "TB-102/108", "TB-102/112",
+        }
+        self.assertTrue(
+            room_numbers.isdisjoint(placeholders),
+            f"Placeholder rooms should be excluded, found: {room_numbers & placeholders}",
+        )
+
+    def test_init_database_schema_matches_production(self):
+        """Regression test: fresh DB created by init_database() has all production columns."""
+        import sqlite3
+        import tempfile
+        from src.database import init_database, DEFAULT_DB_PATH
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fresh_db = Path(tmpdir) / "fresh.db"
+            init_database(fresh_db)
+            conn_fresh = sqlite3.connect(str(fresh_db))
+            conn_prod = sqlite3.connect(str(DEFAULT_DB_PATH))
+            for table in ("rooms", "timetable_entries", "source_files"):
+                fresh_cols = {r[1] for r in conn_fresh.execute(f"PRAGMA table_info({table})")}
+                prod_cols = {r[1] for r in conn_prod.execute(f"PRAGMA table_info({table})")}
+                self.assertEqual(fresh_cols, prod_cols, f"Schema drift detected in table '{table}'.")
+            conn_fresh.close()
+            conn_prod.close()
 
 
 if __name__ == "__main__":

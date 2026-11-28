@@ -18,6 +18,11 @@ from typing import List, Dict, Set, Optional, Any, Tuple
 
 # Import the existing availability engine without modifying it
 from src.availability_engine import find_available_rooms
+from src.room_metadata import (
+    EXCLUDED_PLACEHOLDER_ROOMS,
+    PHYSICAL_ALIASES_MAP,
+)
+from src.room_catalog import load_room_catalog, check_room_requirements, check_date_coverage
 
 BASE_DIR = pathlib.Path(__file__).resolve().parent.parent
 DB_PATH = BASE_DIR / "data" / "room_finder.db"
@@ -45,7 +50,7 @@ class SessionRequest:
         except Exception as exc:
             raise ValueError(f"Invalid date format '{self.date}'. Expected YYYY-MM-DD.") from exc
 
-        # Validate start_time and end_time
+        # Validate start_time and end_time, and normalize to HH:MM
         try:
             t_start = datetime.datetime.strptime(self.start_time, "%H:%M").time()
             t_end = datetime.datetime.strptime(self.end_time, "%H:%M").time()
@@ -57,6 +62,11 @@ class SessionRequest:
                 f"start_time ({self.start_time}) must be strictly earlier than end_time ({self.end_time})."
             )
 
+        # Normalize to zero-padded HH:MM so _sessions_overlap and SQL comparisons
+        # never suffer from lexicographic mismatches (e.g. "9:00" vs "09:00").
+        object.__setattr__(self, "start_time", t_start.strftime("%H:%M"))
+        object.__setattr__(self, "end_time", t_end.strftime("%H:%M"))
+
         # Validate capacity
         if self.expected_students < 0:
             raise ValueError("expected_students must be non-negative.")
@@ -65,10 +75,11 @@ class SessionRequest:
 @dataclass
 class AllocationResult:
     """Result of the CSP solver execution."""
-    status: str                                  # "SUCCESS" or "INFEASIBLE"
+    status: str                                  # "SUCCESS", "INFEASIBLE", or "TIMEOUT"
     allocations: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     reason: Optional[str] = None
     metrics: Dict[str, Any] = field(default_factory=dict)
+    warnings: List[str] = field(default_factory=list)
 
 
 def _sessions_overlap(s1: SessionRequest, s2: SessionRequest) -> bool:
@@ -86,72 +97,19 @@ class CSPSolver:
         self.db_path = db_path
         self._rooms_cache: Optional[Dict[str, Dict[str, Any]]] = None
 
+    # Physical venue alias map imported from centralized room_metadata module.
+    _PHYSICAL_ALIASES: Dict[str, str] = PHYSICAL_ALIASES_MAP
+
     def _get_valid_physical_rooms(self) -> Dict[str, Dict[str, Any]]:
         """Load physical rooms that possess complete and valid metadata.
         
-        Strict validation rules:
-        - Exclude known invalid codes, placeholders, combined notations, and alternate notations.
-        - TB-109 and its alias TB- 109 remain explicitly excluded until separately approved.
-        - Room number, room type, and equipment strings must be non-empty after stripping.
-        - Capacity must be a strictly positive integer (> 0).
-        Currently, exactly 34 physical rooms meet these rigorous conditions.
+        Delegates to load_room_catalog(canonical_only=True) in src.room_catalog.
+        Caches results on the instance (self._rooms_cache) to prevent repeated
+        queries during backtracking search.
+        Currently, exactly 34 physical rooms meet these conditions.
         """
-        if self._rooms_cache is not None:
-            return self._rooms_cache
-
-        # Explicit set of non-physical codes, aliases, and unapproved rooms
-        EXCLUDED_ROOM_CODES = {
-            "EB1-1", "EB1-2", "EB2-2", "EB2-4",
-            "IET Amphi / IM Amphi",
-            "TB-102/108", "TB-102/112",
-            "TB- 109",  # Spaced alias/duplicate remains strictly excluded
-            "Unassigned", "Unspecified / TBD",
-        }
-
-        conn = sqlite3.connect(str(self.db_path))
-        conn.row_factory = sqlite3.Row
-        cur = conn.cursor()
-        query = """
-            SELECT room_id, room_number, building, capacity, room_type, equipment
-            FROM rooms
-            WHERE capacity IS NOT NULL 
-              AND room_type IS NOT NULL 
-              AND equipment IS NOT NULL
-        """
-        cur.execute(query)
-        rooms = {}
-        for row in cur.fetchall():
-            room_num = (row["room_number"] or "").strip()
-            room_type = (row["room_type"] or "").strip()
-            raw_eq = (row["equipment"] or "").strip()
-            cap = row["capacity"]
-
-            # Filter out empty strings or excluded/invalid codes
-            if not room_num or room_num in EXCLUDED_ROOM_CODES:
-                continue
-            if not room_type:
-                continue
-            if not raw_eq:
-                continue
-            if not isinstance(cap, int) or cap <= 0:
-                continue
-
-            # Parse comma-separated equipment into a normalized lower-case set
-            equipment_set = {eq.strip().lower() for eq in raw_eq.split(",") if eq.strip()}
-            if not equipment_set:
-                continue
-
-            rooms[room_num] = {
-                "room_id": row["room_id"],
-                "room_number": room_num,
-                "building": row["building"],
-                "capacity": cap,
-                "room_type": room_type,
-                "equipment_raw": raw_eq,
-                "equipment_set": equipment_set,
-            }
-        conn.close()
-        self._rooms_cache = rooms
+        if self._rooms_cache is None:
+            self._rooms_cache = load_room_catalog(canonical_only=True, db_path=self.db_path)
         return self._rooms_cache
 
     def compute_initial_domain(
@@ -161,7 +119,13 @@ class CSPSolver:
         
         Reuses availability_engine.find_available_rooms to ensure pre-existing
         timetable entries are respected.
-        Applies static capacity, room_type, and equipment matching.
+        Applies static capacity, room_type, and equipment matching via
+        src.room_catalog.check_room_requirements.
+
+        Alias awareness: a canonical room is only considered available if NONE of
+        its known alias names have a conflicting timetable entry.  This prevents
+        a session from being assigned to 'IET Amphitheatre' when its alias
+        'EB-006 (IET)' is simultaneously blocked in the timetable.
         """
         # 1. Query availability engine for rooms free in timetable with capacity
         free_in_timetable = find_available_rooms(
@@ -172,26 +136,31 @@ class CSPSolver:
         )
         free_room_numbers = {r["room_number"] for r in free_in_timetable}
 
-        # Normalize required equipment
-        req_eq = {eq.strip().lower() for eq in session.required_equipment if eq.strip()}
+        # Build a reverse map: canonical_name -> set of all alias names
+        # so we can block a canonical room when any of its aliases is busy.
+        canonical_to_aliases: Dict[str, Set[str]] = {}
+        for alias, canonical in self._PHYSICAL_ALIASES.items():
+            canonical_to_aliases.setdefault(canonical, set()).add(alias)
 
         domain: List[str] = []
         for room_number, room_data in valid_rooms.items():
-            # Must be free in timetable
+            # Must be free in timetable under its own name
             if room_number not in free_room_numbers:
                 continue
 
-            # Must satisfy capacity
-            if room_data["capacity"] < session.expected_students:
+            # Also blocked if any alias of this canonical room is busy in the timetable
+            aliases_for_room = canonical_to_aliases.get(room_number, set())
+            if aliases_for_room - free_room_numbers:
+                # At least one alias is not free → the physical venue is occupied
                 continue
 
-            # Must satisfy room type if specified
-            if session.required_room_type is not None:
-                if room_data["room_type"].lower() != session.required_room_type.strip().lower():
-                    continue
-
-            # Must satisfy all required equipment facilities
-            if req_eq and not req_eq.issubset(room_data["equipment_set"]):
+            # Must satisfy static capacity, room type, and equipment requirements
+            if not check_room_requirements(
+                room=room_data,
+                min_capacity=session.expected_students,
+                required_room_type=session.required_room_type,
+                required_equipment=session.required_equipment,
+            ):
                 continue
 
             domain.append(room_number)
@@ -200,10 +169,28 @@ class CSPSolver:
         domain.sort()
         return domain
 
-    def solve(self, sessions: List[SessionRequest]) -> AllocationResult:
+    def solve(
+        self,
+        sessions: List[SessionRequest],
+        max_backtracks: Optional[int] = 50_000,
+        time_limit_seconds: Optional[float] = 30.0,
+    ) -> AllocationResult:
         """Execute the CSP solver on a batch of session requests.
         
-        Returns an AllocationResult indicating SUCCESS or INFEASIBLE.
+        Returns an AllocationResult indicating SUCCESS, INFEASIBLE, or TIMEOUT.
+
+        Parameters
+        ----------
+        sessions:
+            List of session requests to allocate.
+        max_backtracks:
+            Hard upper limit on the number of backtrack steps before the solver
+            gives up and returns status ``"TIMEOUT"``.  Defaults to 50 000.
+            Pass ``None`` to disable the limit (useful for exhaustive tests only).
+        time_limit_seconds:
+            Wall-clock time budget in seconds.  Defaults to 30 s.  The solver
+            checks the elapsed time each time it enters ``_backtrack`` and returns
+            ``"TIMEOUT"`` when the budget is exceeded.  Pass ``None`` to disable.
         """
         start_clock = time.perf_counter()
 
@@ -223,6 +210,16 @@ class CSPSolver:
             if s.session_id in seen_ids:
                 raise ValueError(f"Duplicate session_id detected: '{s.session_id}'.")
             seen_ids.add(s.session_id)
+
+        # Collect per-session date-coverage warnings
+        solve_warnings: List[str] = []
+        seen_dates: Set[str] = set()
+        for s in sessions:
+            if s.date not in seen_dates:
+                seen_dates.add(s.date)
+                w = check_date_coverage(s.date)
+                if w and w not in solve_warnings:
+                    solve_warnings.append(w)
 
         # Load valid physical rooms with complete metadata (34 rooms)
         valid_rooms = self._get_valid_physical_rooms()
@@ -261,8 +258,47 @@ class CSPSolver:
                         "time_ms": round(elapsed_ms, 3),
                         "bottleneck_session": s.session_id,
                     },
+                    warnings=solve_warnings,
                 )
             domains[s] = dom
+
+        # -------------------------------------------------------------
+        # 3b. Feasibility Pre-Check (Pigeonhole / Instantaneous Clique)
+        # -------------------------------------------------------------
+        # For large concurrent cliques (5+ mutually overlapping sessions),
+        # backtracking over an infeasible pigeonhole bottleneck can explode
+        # combinatorially.  If k >= 5 mutually overlapping sessions share fewer
+        # than k distinct candidate rooms, return INFEASIBLE immediately.
+        # Smaller cliques (<= 4) proceed through standard MRV + Forward Checking
+        # so small-batch diagnostic behavior is preserved.
+        for anchor in sessions:
+            active_clique = [
+                other for other in sessions
+                if other.date == anchor.date
+                and other.start_time <= anchor.start_time < other.end_time
+            ]
+            if len(active_clique) >= 5:
+                union_rooms: Set[str] = set()
+                for member in active_clique:
+                    union_rooms.update(domains[member])
+                if len(union_rooms) < len(active_clique):
+                    elapsed_ms = (time.perf_counter() - start_clock) * 1000.0
+                    return AllocationResult(
+                        status="INFEASIBLE",
+                        allocations={},
+                        reason=(
+                            f"Feasibility pre-check failed on {anchor.date} at {anchor.start_time}: "
+                            f"{len(active_clique)} overlapping sessions require distinct rooms, "
+                            f"but only {len(union_rooms)} distinct candidate room(s) are available "
+                            f"across their combined domains."
+                        ),
+                        metrics={
+                            "sessions_count": len(sessions),
+                            "backtracks": 0,
+                            "time_ms": round(elapsed_ms, 3),
+                        },
+                        warnings=solve_warnings,
+                    )
 
         # -------------------------------------------------------------
         # 4. Search Metrics
@@ -273,6 +309,15 @@ class CSPSolver:
             "forward_checking_prunings": 0,
             "recursive_calls": 0,
             "time_ms": 0.0,
+        }
+
+        # Shared mutable budget state passed into the recursive search.
+        # Using a list so the integer can be mutated inside the nested function.
+        budget = {
+            "max_backtracks": max_backtracks,       # None = unlimited
+            "time_limit_s": time_limit_seconds,     # None = unlimited
+            "start_clock": start_clock,
+            "timed_out": False,
         }
 
         # -------------------------------------------------------------
@@ -287,10 +332,24 @@ class CSPSolver:
             domains=domains,
             conflict_graph=conflict_graph,
             metrics=metrics,
+            budget=budget,
         )
 
         elapsed_ms = (time.perf_counter() - start_clock) * 1000.0
         metrics["time_ms"] = round(elapsed_ms, 3)
+
+        if budget["timed_out"]:
+            return AllocationResult(
+                status="TIMEOUT",
+                allocations={},
+                reason=(
+                    f"Solver budget exhausted after {metrics['backtracks']} backtrack(s) "
+                    f"and {elapsed_ms:.1f} ms without finding a conflict-free allocation. "
+                    "Try simplifying the request or increasing the budget."
+                ),
+                metrics=metrics,
+                warnings=solve_warnings,
+            )
 
         if not success:
             return AllocationResult(
@@ -298,6 +357,7 @@ class CSPSolver:
                 allocations={},
                 reason="All search branches exhausted without finding a conflict-free room allocation.",
                 metrics=metrics,
+                warnings=solve_warnings,
             )
 
         # Format allocation response with room metadata
@@ -319,6 +379,7 @@ class CSPSolver:
             allocations=allocations_out,
             reason=None,
             metrics=metrics,
+            warnings=solve_warnings,
         )
 
     def _select_variable(
@@ -348,12 +409,34 @@ class CSPSolver:
         domains: Dict[SessionRequest, List[str]],
         conflict_graph: Dict[SessionRequest, List[SessionRequest]],
         metrics: Dict[str, Any],
+        budget: Optional[Dict[str, Any]] = None,
     ) -> bool:
         """Core recursive Backtracking Search algorithm.
         
         Returns True if a complete valid assignment is found, False otherwise.
+        Returns False immediately (signalling the caller to check budget["timed_out"])
+        when the backtrack or time budget is exceeded.
         """
+        if budget is None:
+            budget = {
+                "max_backtracks": None,
+                "time_limit_s": None,
+                "start_clock": time.perf_counter(),
+                "timed_out": False,
+            }
+
         metrics["recursive_calls"] += 1
+
+        # Budget enforcement: check node count and wall-clock time.
+        # Performed at the start of each recursive call to avoid unbounded execution.
+        if budget["max_backtracks"] is not None and metrics["backtracks"] >= budget["max_backtracks"]:
+            budget["timed_out"] = True
+            return False
+        if budget["time_limit_s"] is not None:
+            elapsed = time.perf_counter() - budget["start_clock"]
+            if elapsed >= budget["time_limit_s"]:
+                budget["timed_out"] = True
+                return False
 
         # Base case: All variables successfully assigned
         if not unassigned:
@@ -389,8 +472,16 @@ class CSPSolver:
 
             # 3. Recurse if no wipeout occurred
             if not wipeout:
-                if self._backtrack(unassigned, assignment, domains, conflict_graph, metrics):
+                if self._backtrack(unassigned, assignment, domains, conflict_graph, metrics, budget):
                     return True
+                # Propagate budget timeout immediately — do not try more candidates
+                if budget["timed_out"]:
+                    for neighbor in pruned_from:
+                        domains[neighbor].append(room)
+                        domains[neighbor].sort()
+                    del assignment[var]
+                    unassigned.add(var)
+                    return False
 
             # 4. Backtrack / Undo Tentative Assignment:
             # - Record backtrack count

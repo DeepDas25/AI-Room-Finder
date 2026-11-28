@@ -52,11 +52,11 @@ In higher education institutions:
 ```mermaid
 flowchart TD
     subgraph DataLayer["1. Data Layer"]
-        A["Timetable PDFs\n(1st, 3rd, 5th Sem Engineering & BBA)"] --> B["PDF Extraction & Cleaning Pipeline\n(src/extract_timetable.py, src/extract_sem5.py)"]
+        A["Timetable PDFs\n(1st, 3rd, 5th Sem Engineering & BBA)"] --> B["PDF Extraction & Cleaning Pipeline\n(tools/extract_timetable.py, tools/extract_sem5.py)"]
         B --> C["Data Validation & Auditing\n(data/processed/*_approved.csv)"]
         C --> D[("SQLite Relational Database\ndata/room_finder.db\n(856 timetable entries, 45 room rows)")]
         
-        E["Room Metadata Template\n(data/rooms_metadata_template.csv)"] --> F["Metadata Importer & Normalizer\n(src/import_rooms_metadata.py)"]
+        E["Room Metadata Template\n(data/rooms_metadata_template.csv)"] --> F["Metadata Importer & Normalizer\n(tools/import_rooms_metadata.py)"]
         F --> D
     end
 
@@ -120,8 +120,8 @@ The system uses an SQLite database located at `data/room_finder.db`.
 
 ### Core Database Tables
 
-#### 1. `rooms` (45 total records, 35 active physical rooms)
-Stores campus rooms, laboratories, seminar halls, and tracking status.
+#### 1. `rooms` (45 total records, 35 metadata-complete records, 34 canonical physical venues)
+Stores campus rooms, laboratories, seminar halls, and tracking status. Out of 45 total database records, 10 represent placeholder or non-physical strings with NULL metadata. The remaining 35 metadata-complete records represent exactly 34 unique canonical physical venues, with `EB-006 (IET)` identified as an alias of `IET Amphitheatre`.
 | Column | Type | Constraints | Description |
 | :--- | :--- | :--- | :--- |
 | `room_id` | INTEGER | PRIMARY KEY AUTOINCREMENT | Unique room identifier |
@@ -171,7 +171,7 @@ Tracks metadata for source timetable PDF documents.
   - *Engineering 5th Semester:* 242 entries
   - *BBA Timetable:* 132 entries
 - **Unresolved Visiting Faculty Entries:** **2 entries** (deliberately preserved in `data/processed/visiting_faculty_unresolved.csv` and excluded from physical room occupancy until venues are officially confirmed).
-- **Physical Room Inventory:** **35 approved physical rooms** with complete metadata. Canonical `TB-109` is included (Capacity 80, Classroom, full equipment), while spaced alias `TB- 109` and non-physical strings (`EB1-1`, `EB1-2`, `EB2-2`, `EB2-4`, `TB-102/108`, `TB-102/112`, `Unassigned`, `Unspecified / TBD`) are strictly excluded.
+- **Physical Room Inventory:** **34 unique canonical physical venues** (from 35 metadata-complete records among 45 total database rows). Canonical `TB-109` is included (Capacity 80, Classroom, full equipment), `EB-006 (IET)` is resolved as an alias of canonical venue `IET Amphitheatre` rather than a separate venue, while spaced alias `TB- 109` and non-physical strings (`EB1-1`, `EB1-2`, `EB2-2`, `EB2-4`, `TB-102/108`, `TB-102/112`, `Unassigned`, `Unspecified / TBD`) are strictly excluded.
 
 ---
 
@@ -183,12 +183,12 @@ Tracks metadata for source timetable PDF documents.
 - Provides safe, idempotent connection and table creation helpers.
 
 ### 2. Timetable PDF Processing Pipeline
-- `src/extract_timetable.py` & `src/extract_sem5.py`: Parses PDF schedules into structured tabular records.
-- `src/validate_data.py`: Audits time formatting, day names, duplicate rows, multi-slot classes, and date ranges.
-- `src/create_approved_dataset.py`: Normalizes date splits (e.g., FinTech Monday class in IET Amphitheatre from Aug 3–31, transitioning to IM Amphitheatre from Sep 1–Dec 15).
-- `src/import_to_db.py`: Safely populates `rooms` and `timetable_entries` without creating duplicate records.
+- `tools/extract_timetable.py` & `tools/extract_sem5.py`: Parses PDF schedules into structured tabular records.
+- `tools/validate_data.py`: Audits time formatting, day names, duplicate rows, multi-slot classes, and date ranges.
+- `tools/create_approved_dataset.py`: Normalizes date splits (e.g., FinTech Monday class in IET Amphitheatre from Aug 3–31, transitioning to IM Amphitheatre from Sep 1–Dec 15).
+- `tools/import_to_db.py`: Safely populates `rooms` and `timetable_entries` without creating duplicate records.
 
-### 3. Room Metadata Management (`src/import_rooms_metadata.py`, `src/export_rooms_template.py`)
+### 3. Room Metadata Management (`tools/import_rooms_metadata.py`, `tools/export_rooms_template.py`)
 - Standardizes room types (`Classroom`, `Computer Lab`, `Seminar Room`), seating capacities (60, 80, 100), and facilities (`AC`, `Smartboard`, `Projector`, `Computers`, `Wi-Fi`, `Power sockets`).
 - Creates automated database snapshots in `data/backup/` before any updates.
 - Export utility generates `data/rooms_metadata_template.csv` for manual inspection.
@@ -268,7 +268,7 @@ The CSP solver assigns physical rooms to academic session requests satisfying al
 ```mermaid
 flowchart TD
     Start(["Input: Batch of Session Requests"]) --> Validate["Validate Input (Duplicate IDs, Formats, Capacity >= 0)"]
-    Validate --> LoadRooms["Load Valid Physical Rooms (Exactly 35 approved rooms)"]
+    Validate --> LoadRooms["Load Valid Physical Rooms (34 canonical physical venues)"]
     LoadRooms --> ConfGraph["Build Conflict Graph (Link sessions overlapping in date & time)"]
     ConfGraph --> InitDomains["Compute Initial Domains D(s) via availability_engine & metadata"]
     InitDomains --> CheckEmpty{"Any Initial Domain Empty?"}
@@ -332,6 +332,7 @@ Physical venue aliases occur when multiple identifiers refer to the same physica
 AI_project/
 ├── data/
 │   ├── backup/                                 # Automated database and CSV backups
+│   │   └── room_finder.db.phase1_baseline.bak  # Phase 1 baseline database backup
 │   ├── processed/                              # Validated and processed CSV datasets
 │   │   ├── all_timetable_entries_approved.csv # 856 approved timetable records
 │   │   ├── unique_rooms_approved.csv          # Verified room inventory
@@ -349,29 +350,34 @@ AI_project/
 │   ├── availability_engine.py                  # Temporal availability search engine
 │   ├── building_mapper.py                      # Campus node normalizer & alias resolver
 │   ├── campus_graph.py                         # Spatial campus graph & heuristic functions
-│   ├── count_rows.py                           # Dataset row verification utility
-│   ├── create_approved_dataset.py              # Approved dataset generator
 │   ├── csp_solver.py                           # CSP Room Allocation Solver (AI Engine)
 │   ├── database.py                             # Database initialization and connection
+│   ├── nlp_assistant.py                        # Natural Language Search Assistant
+│   ├── room_metadata.py                        # Centralized room metadata and alias groups
+│   └── room_recommender.py                     # Multi-criteria recommendation & alias engine
+├── tests/
+│   ├── __init__.py                             # Test package initialization
+│   ├── test_astar_search.py                    # A* search unit tests (7 tests)
+│   ├── test_availability_engine.py             # Availability engine unit tests (9 tests)
+│   ├── test_building_mapper.py                 # Building mapper unit tests (8 tests)
+│   ├── test_campus_graph.py                    # Campus graph & heuristic unit tests (7 tests)
+│   ├── test_csp_solver.py                      # CSP solver unit tests (18 tests)
+│   ├── test_nlp_assistant.py                   # NLP assistant unit tests (21 tests)
+│   ├── test_room_metadata.py                   # Room metadata unit tests (7 tests)
+│   └── test_room_recommender.py                # Recommender & alias unit tests (43 tests)
+├── tools/
+│   ├── __init__.py                             # Tools package initialization
+│   ├── count_rows.py                           # Dataset row verification utility
+│   ├── create_approved_dataset.py              # Approved dataset generator
 │   ├── export_rooms_template.py                # Room metadata CSV export utility
 │   ├── extract_sem5.py                         # Semester 5 timetable extraction script
 │   ├── extract_timetable.py                    # Semester 1, 3, BBA timetable extraction
 │   ├── import_rooms_metadata.py                # Idempotent room metadata database updater
 │   ├── import_to_db.py                         # Timetable dataset database importer
-│   ├── nlp_assistant.py                        # Natural Language Search Assistant
-│   ├── room_recommender.py                     # Multi-criteria recommendation & alias engine
-│   ├── test_astar_search.py                    # A* search unit tests (7 tests)
-│   ├── test_availability_engine.py             # Availability engine unit tests (6 tests)
-│   ├── test_building_mapper.py                 # Building mapper unit tests (8 tests)
-│   ├── test_campus_graph.py                    # Campus graph & heuristic unit tests (7 tests)
-│   ├── test_csp_solver.py                      # CSP solver unit tests (13 tests)
-│   ├── test_nlp_assistant.py                   # NLP assistant unit tests (18 tests)
-│   ├── test_room_metadata.py                   # Room metadata unit tests (7 tests)
-│   ├── test_room_recommender.py                # Recommender & alias unit tests (43 tests)
 │   ├── validate_data.py                        # Dataset validation and integrity auditor
 │   └── verify_import.py                        # Database import verification script
-├── test_db.py                                  # Database foundation test script
 ├── .gitignore                                  # Git ignore rules
+├── requirements.txt                            # Project dependencies specification
 └── README.md                                   # Project documentation
 ```
 
@@ -395,9 +401,9 @@ No third-party packages or heavy dependencies are required; the entire system ru
 
 ## 13. How to Run
 
-### 1. Initialize or Verify the Database Foundation
+### 1. Verify Database Import
 ```bash
-python test_db.py
+python tools/verify_import.py
 ```
 
 ### 2. Query Room Availability via CLI
@@ -490,10 +496,10 @@ else:
 ### 7. Re-export or Re-import Room Metadata
 ```bash
 # Export current metadata template
-python src/export_rooms_template.py
+python tools/export_rooms_template.py
 
 # Import / update room metadata into SQLite
-python -m src.import_rooms_metadata
+python -m tools.import_rooms_metadata
 ```
 
 ---
@@ -505,42 +511,39 @@ The test suite covers database constraints, room metadata, availability queries,
 ### Run All Unit and Regression Tests
 Execute the test runner from the root directory:
 ```bash
-python -m unittest discover -s src -p "test_*.py" -v
+python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
 ### Run Specific Test Modules
 ```bash
-# 1. Test Room Availability Engine (6 tests)
-python -m unittest src/test_availability_engine.py -v
+# 1. Test Room Availability Engine (9 tests)
+python -m unittest tests/test_availability_engine.py -v
 
 # 2. Test Room Metadata & Physical Room Integrity (7 tests)
-python -m unittest src/test_room_metadata.py -v
+python -m unittest tests/test_room_metadata.py -v
 
-# 3. Test CSP Room Allocation Engine (13 tests)
-python -m unittest src/test_csp_solver.py -v
+# 3. Test CSP Room Allocation Engine (18 tests)
+python -m unittest tests/test_csp_solver.py -v
 
 # 4. Test Campus Graph & Heuristics (7 tests)
-python -m unittest src/test_campus_graph.py -v
+python -m unittest tests/test_campus_graph.py -v
 
 # 5. Test A* Search Route Navigation (7 tests)
-python -m unittest src/test_astar_search.py -v
+python -m unittest tests/test_astar_search.py -v
 
 # 6. Test Campus Building Mapper (8 tests)
-python -m unittest src/test_building_mapper.py -v
+python -m unittest tests/test_building_mapper.py -v
 
 # 7. Test Room Recommender & Alias Deduplication (43 tests)
-python -m unittest src/test_room_recommender.py -v
+python -m unittest tests/test_room_recommender.py -v
 
-# 8. Test Natural Language Search Assistant (18 tests)
-python -m unittest src/test_nlp_assistant.py -v
-
-# 9. Test Database Foundation (test_db.py)
-python test_db.py
+# 8. Test Natural Language Search Assistant (21 tests)
+python -m unittest tests/test_nlp_assistant.py -v
 ```
 
 ### Current Test Suite Status
-- **Total Test Cases Executed:** **109 tests**
-- **Passed:** **109**
+- **Total Test Cases Executed:** **120 tests**
+- **Passed:** **120**
 - **Failed:** **0**
 - **Status:** **100% OK**
 
@@ -552,14 +555,14 @@ python test_db.py
 | :--- | :---: | :--- |
 | **Phase 1: Database Foundation** | **Completed** | Relational SQLite schema (`rooms`, `timetable_entries`, `source_files`) with foreign keys enabled. |
 | **Phase 2: Timetable Extraction & Audit** | **Completed** | Extracted and validated 856 approved entries across 4 timetable schedules; 2 visiting faculty entries isolated. |
-| **Phase 3: Room Metadata Standardization** | **Completed** | Physical room capacity, room types, and facility equipment populated; 35 approved physical rooms active. |
+| **Phase 3: Room Metadata Standardization** | **Completed** | Physical room capacity, room types, and facility equipment populated; 35 metadata-complete records representing 34 canonical venues. |
 | **Phase 4: Room Availability Engine** | **Completed** | Temporal conflict detection, partial overlaps, capacity filtering, and date-range support fully verified. |
 | **Phase 5: CSP Room Allocation Engine** | **Completed** | Backtracking Search with dynamic MRV, Degree Heuristic, Forward Checking, and exact domain restoration. |
 | **Phase 6: Campus Graph & A\* Search** | **Completed** | Spatial graph modeling academic blocks, consistent admissible heuristics, and optimal route navigation. |
 | **Phase 7: Building Normalization Mapper** | **Completed** | Resolves campus node codes, specialized facilities (AIC, BYOD), and strict unmapped room preservation. |
 | **Phase 8: Room Recommender & Alias Fix** | **Completed** | Multi-criteria ranking, campus-wide & building filtering, and physical venue alias deduplication (`IET Amphitheatre` / `EB-006 (IET)`). |
 | **Phase 9: Natural Language Search Assistant** | **Completed** | Rule-based conversational assistant supporting general, nearby, building-filtered, and detailed queries with robust validation. |
-| **Phase 10: Full Regression Verification** | **Completed** | 109 automated unit tests passing across all 8 test suites with 100% success rate. |
+| **Phase 10: Full Regression Verification** | **Completed** | 120 automated unit tests passing across all 8 test suites with 100% success rate. |
 
 ---
 

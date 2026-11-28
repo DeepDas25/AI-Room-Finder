@@ -13,7 +13,7 @@ import csv
 import pathlib
 
 # Paths (project root is the working directory)
-BASE_DIR = pathlib.Path(r"C:/Users/deepa/OneDrive/Desktop/AI_project")
+BASE_DIR = pathlib.Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data" / "processed"
 
 ALL_PATH = DATA_DIR / "all_timetable_entries_with_sem5.csv"
