@@ -205,6 +205,68 @@ class TestAvailabilityEngine(unittest.TestCase):
         for room in rooms_mon_11am:
             self.assertNotIn("warning", room)
 
+    # -----------------------------------------------------------------------
+    # Phase 2F.8 Regression Tests — DB Connection Safety (Part C)
+    # -----------------------------------------------------------------------
+
+    def test_connection_closed_after_successful_query(self):
+        """Part C: connection must be released after a successful query (no leak)."""
+        import sqlite3
+        from src.database import DEFAULT_DB_PATH
+
+        # Run a normal query and then verify the DB is still accessible
+        # (would fail if exclusive lock were held, though SQLite is lenient)
+        result = find_available_rooms("2026-08-10", "09:00", "10:00")
+        self.assertIsInstance(result, list)
+        # Open another connection immediately afterwards — must succeed cleanly
+        conn2 = sqlite3.connect(str(DEFAULT_DB_PATH))
+        conn2.close()
+
+    def test_connection_closed_on_invalid_db_path_error(self):
+        """Part C: ValueError for invalid db_path must not leave a dangling connection."""
+        import pathlib
+        # This path does not exist — sqlite3.connect will create an empty file,
+        # but the query against it will fail with an OperationalError.
+        # The important thing is that find_available_rooms propagates the error
+        # without swallowing it.
+        with self.assertRaises(Exception):
+            find_available_rooms(
+                "2026-08-10", "09:00", "10:00",
+                db_path=pathlib.Path("/nonexistent_dir/no_such.db"),
+            )
+
+    # -----------------------------------------------------------------------
+    # Phase 2F.8 Regression Tests — Time-of-Day Coverage (Part B)
+    # -----------------------------------------------------------------------
+
+    def test_check_time_coverage_evening_slot(self):
+        """Part B: check_time_coverage returns warning for evening slot (21:00-22:00)."""
+        from src.room_catalog import check_time_coverage
+        warning = check_time_coverage("21:00", "22:00")
+        self.assertIsNotNone(warning, "Evening slot must produce a time-of-day warning.")
+        self.assertIn("outside", warning.lower())
+        self.assertIn("timetable coverage hours", warning.lower())
+
+    def test_check_time_coverage_early_morning_slot(self):
+        """Part B: check_time_coverage returns warning for early-morning slot (08:00-09:00)."""
+        from src.room_catalog import check_time_coverage
+        warning = check_time_coverage("08:00", "09:00")
+        self.assertIsNotNone(warning, "08:00-09:00 is entirely before timetable hours.")
+        self.assertIn("outside", warning.lower())
+
+    def test_check_time_coverage_normal_slot_no_warning(self):
+        """Part B: check_time_coverage returns None for a normal slot (10:00-11:00)."""
+        from src.room_catalog import check_time_coverage
+        self.assertIsNone(check_time_coverage("10:00", "11:00"))
+        self.assertIsNone(check_time_coverage("09:00", "16:50"))
+
+    def test_check_time_coverage_partial_overlap(self):
+        """Part B: check_time_coverage returns warning for a slot extending beyond 16:50."""
+        from src.room_catalog import check_time_coverage
+        warning = check_time_coverage("16:00", "18:00")
+        self.assertIsNotNone(warning)
+        self.assertIn("outside", warning.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

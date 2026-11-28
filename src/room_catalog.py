@@ -78,6 +78,58 @@ def check_date_coverage(date_str: str) -> Optional[str]:
     return None
 
 
+# ---------------------------------------------------------------------------
+# Timetable time-of-day coverage (09:00–16:50)
+# ---------------------------------------------------------------------------
+
+TIMETABLE_FIRST_START: datetime.time = datetime.time(9, 0)
+TIMETABLE_LAST_END: datetime.time = datetime.time(16, 50)
+
+
+def check_time_coverage(start_time_str: str, end_time_str: str) -> Optional[str]:
+    """Return a human-readable warning if the requested slot is outside timetable hours.
+
+    The production timetable records classes between **09:00 and 16:50**.
+    Requests for slots that begin before 09:00 or end after 16:50 will find no
+    conflicts in ``timetable_entries`` for that portion of the slot and will
+    therefore report rooms as available even if they are actually occupied.
+
+    Args:
+        start_time_str: 24-hour ``HH:MM`` string.
+        end_time_str: 24-hour ``HH:MM`` string.
+
+    Returns:
+        A warning string if any part of the slot is outside timetable hours,
+        or ``None`` if the slot is entirely within covered hours (or cannot be
+        parsed — parsing errors are left for the caller to handle separately).
+    """
+    try:
+        start = datetime.time.fromisoformat(start_time_str)
+        end = datetime.time.fromisoformat(end_time_str)
+    except (ValueError, TypeError):
+        return None  # unparseable times: let callers handle validation
+
+    entirely_before = end <= TIMETABLE_FIRST_START
+    entirely_after = start >= TIMETABLE_LAST_END
+    if entirely_before or entirely_after:
+        return (
+            f"The requested time slot ({start_time_str}–{end_time_str}) is entirely outside "
+            f"the timetable coverage hours ({TIMETABLE_FIRST_START.strftime('%H:%M')}–"
+            f"{TIMETABLE_LAST_END.strftime('%H:%M')}). "
+            "No conflict data exists for this period; all rooms will appear available."
+        )
+
+    if start < TIMETABLE_FIRST_START or end > TIMETABLE_LAST_END:
+        return (
+            f"The requested time slot ({start_time_str}–{end_time_str}) extends outside "
+            f"the timetable coverage hours ({TIMETABLE_FIRST_START.strftime('%H:%M')}–"
+            f"{TIMETABLE_LAST_END.strftime('%H:%M')}). "
+            "Availability outside these hours may not reflect actual room use."
+        )
+
+    return None
+
+
 def get_data_coverage() -> Dict[str, Any]:
     """Return a snapshot of known data-quality limitations.
 

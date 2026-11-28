@@ -619,6 +619,146 @@ class TestNLPAssistant(unittest.TestCase):
         self.assertEqual(res.query.filter_building, "EB2")
         self.assertEqual(res.query.start_time, "15:00")
 
+    # -----------------------------------------------------------------------
+    # Phase 2F.8 Regression Tests — NLP Bug Fixes
+    # -----------------------------------------------------------------------
+
+    @patch("src.nlp_assistant.recommend_rooms", return_value=[])
+    def test_noon_parsed_as_1200(self, mock_rec):
+        """Part A1: 'at noon' must parse to start_time=12:00, not current time."""
+        res = process_natural_language_request("Find a room at noon", reference_now=self.ref_now)
+        self.assertEqual(res.status, "SUCCESS", msg=res.error_message or res.clarification_prompt)
+        self.assertEqual(res.query.start_time, "12:00")
+        self.assertEqual(res.query.end_time, "13:00")
+
+    @patch("src.nlp_assistant.recommend_rooms", return_value=[])
+    def test_midnight_parsed_as_0000(self, mock_rec):
+        """Part A1: 'at midnight' must parse to start_time=00:00, not current time."""
+        res = process_natural_language_request("Find a room at midnight", reference_now=self.ref_now)
+        self.assertEqual(res.status, "SUCCESS", msg=res.error_message or res.clarification_prompt)
+        self.assertEqual(res.query.start_time, "00:00")
+        self.assertEqual(res.query.end_time, "01:00")
+
+    def test_large_capacity_returns_error(self):
+        """Part A2: capacity > 9999 must not be silently ignored — must return NEEDS_CLARIFICATION."""
+        res = process_natural_language_request(
+            "Find a room for 100000 students", reference_now=self.ref_now
+        )
+        # Must NOT silently succeed with min_capacity=0
+        self.assertNotEqual(
+            res.status, "SUCCESS",
+            "100000 students must not silently produce a valid SUCCESS result with capacity=0."
+        )
+        self.assertIn(res.status, ("NEEDS_CLARIFICATION", "ERROR"))
+        # Error message must mention the extracted number
+        msg = res.clarification_prompt or res.error_message or ""
+        self.assertTrue(
+            "100000" in msg or "unreasonably large" in msg.lower() or "large" in msg.lower(),
+            f"Expected mention of unreasonable capacity in message: {msg}"
+        )
+
+    def test_capacity_within_range_still_works(self):
+        """Part A2: normal capacity values must still parse correctly."""
+        from src.nlp_assistant import _extract_capacity
+        self.assertEqual(_extract_capacity("for 40 students"), 40)
+        self.assertEqual(_extract_capacity("capacity of 999"), 999)
+        self.assertEqual(_extract_capacity("seats 1000"), 1000)
+        self.assertEqual(_extract_capacity("for 9999 people"), 9999)
+
+    def test_capacity_exactly_at_boundary(self):
+        """Part A2: capacity of exactly 9999 is accepted; 10000 raises ValueError."""
+        from src.nlp_assistant import _extract_capacity
+        self.assertEqual(_extract_capacity("for 9999 students"), 9999)
+        with self.assertRaises(ValueError):
+            _extract_capacity("for 10000 students")
+
+    @patch("src.nlp_assistant.recommend_rooms", return_value=[])
+    def test_im_as_verb_prefix_not_building(self, mock_rec):
+        """Part A4: 'im looking for a room' must NOT match the IM building."""
+        res = process_natural_language_request(
+            "im looking for a room", reference_now=self.ref_now
+        )
+        self.assertEqual(res.status, "SUCCESS", msg=res.clarification_prompt or res.error_message)
+        self.assertIsNone(
+            res.query.filter_building,
+            "Bare 'im' as verb prefix must not set filter_building=IM."
+        )
+        self.assertIsNone(res.query.preferred_building)
+
+    @patch("src.nlp_assistant.recommend_rooms", return_value=[])
+    def test_im_after_preposition_matches_building(self, mock_rec):
+        """Part A4: 'in IM' must still correctly identify the IM building."""
+        res = process_natural_language_request(
+            "Find a room in IM at 2pm", reference_now=self.ref_now
+        )
+        self.assertEqual(res.status, "SUCCESS", msg=res.clarification_prompt or res.error_message)
+        self.assertEqual(res.query.filter_building, "IM",
+                         "Explicit 'in IM' must set filter_building=IM.")
+
+    def test_meaningless_input_returns_needs_clarification(self):
+        """Part A3: meaningless/empty-of-criteria input must return NEEDS_CLARIFICATION, not SUCCESS."""
+        meaningless_queries = [
+            "hello",
+            "asdfghjkl",
+            "hi there",
+            "good morning",
+        ]
+        for q in meaningless_queries:
+            res = process_natural_language_request(q, reference_now=self.ref_now)
+            self.assertIn(
+                res.status, ("NEEDS_CLARIFICATION", "ERROR"),
+                msg=f"Meaningless input '{q}' must not silently return SUCCESS (got {res.status})."
+            )
+            # Must not have produced a valid query object with today's fallback time
+            if res.status == "SUCCESS":
+                self.fail(f"Input '{q}' returned SUCCESS with query={res.query}.")
+
+    @patch("src.nlp_assistant.recommend_rooms", return_value=[])
+    def test_evening_slot_produces_time_coverage_warning(self, mock_rec):
+        """Part B: evening slot (21:00-22:00) from '9 to 10 pm' must produce a time-of-day warning."""
+        res = process_natural_language_request(
+            "Find a room from 9 to 10 pm today", reference_now=self.ref_now
+        )
+        self.assertEqual(res.status, "SUCCESS", msg=res.error_message)
+        self.assertEqual(res.query.start_time, "21:00")
+        self.assertEqual(res.query.end_time, "22:00")
+        # A warning about time coverage must be present
+        self.assertTrue(
+            any("outside" in w.lower() and ("timetable" in w.lower() or "coverage" in w.lower())
+                for w in res.warnings),
+            f"Expected time-of-day coverage warning, got warnings: {res.warnings}"
+        )
+
+    @patch("src.nlp_assistant.recommend_rooms", return_value=[])
+    def test_early_morning_slot_produces_time_coverage_warning(self, mock_rec):
+        """Part B: early-morning slot (08:00-09:00) must produce a time-of-day warning."""
+        res = process_natural_language_request(
+            "Find a room from 8am to 9am today", reference_now=self.ref_now
+        )
+        self.assertEqual(res.status, "SUCCESS", msg=res.error_message)
+        self.assertEqual(res.query.start_time, "08:00")
+        self.assertEqual(res.query.end_time, "09:00")
+        self.assertTrue(
+            any("outside" in w.lower() or "coverage" in w.lower() for w in res.warnings),
+            f"Expected time-of-day coverage warning, got warnings: {res.warnings}"
+        )
+
+    @patch("src.nlp_assistant.recommend_rooms", return_value=[])
+    def test_normal_slot_produces_no_time_coverage_warning(self, mock_rec):
+        """Part B: a normal daytime slot (10:00-11:00) must NOT produce a time-of-day warning."""
+        res = process_natural_language_request(
+            "Find a room from 10 to 11 today", reference_now=self.ref_now
+        )
+        self.assertEqual(res.status, "SUCCESS", msg=res.error_message)
+        # No time-coverage warning expected; date-coverage warnings are ok
+        time_cov_warnings = [
+            w for w in res.warnings
+            if "timetable coverage hours" in w.lower() or "outside the timetable coverage hours" in w.lower()
+        ]
+        self.assertEqual(
+            time_cov_warnings, [],
+            f"Unexpected time-coverage warning for normal slot: {time_cov_warnings}"
+        )
 
 
 if __name__ == "__main__":

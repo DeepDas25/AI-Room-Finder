@@ -153,69 +153,72 @@ def find_available_rooms(
     conn.row_factory = sqlite3.Row
     cur = conn.cursor()
 
-    # -------------------------------------------------------------------
-    # Base room query – exclude placeholder/non-physical rooms and apply
-    # capacity filter when possible.
-    # -------------------------------------------------------------------
-    placeholders_sql = ", ".join("?" for _ in _EXCLUDED_PLACEHOLDER_ROOMS)
-    capacity_clause = ""
-    params: List[Any] = list(_EXCLUDED_PLACEHOLDER_ROOMS)
-    if min_capacity > 0:
-        capacity_clause = "AND (capacity IS NOT NULL AND capacity >= ?)"
-        params.append(min_capacity)
-    room_query = f"""
-        SELECT room_number, building, capacity
-        FROM rooms
-        WHERE room_number NOT IN ({placeholders_sql})
-          AND LOWER(TRIM(building)) != 'unassigned'
-          {capacity_clause}
-    """
-    cur.execute(room_query, params)
-    all_rooms = [dict(row) for row in cur.fetchall()]
-
-    available_rooms: List[Dict[str, Any]] = []
-
-    # -------------------------------------------------------------------
-    # For each room, check for overlapping timetable entries
-    # -------------------------------------------------------------------
-    for room in all_rooms:
-        room_number = room["room_number"]
-        overlap_sql = """
-            SELECT 1
-            FROM timetable_entries
-            WHERE room_number = ?
-              AND (effective_start_date IS NULL OR effective_start_date <= ?)
-              AND (effective_end_date IS NULL OR effective_end_date >= ?)
-              AND day = ?
-              AND NOT (
-                  end_time <= ?   -- existing class ends before our start
-                  OR start_time >= ?   -- existing class starts after our end
-              )
-            LIMIT 1;
+    try:
+        # -------------------------------------------------------------------
+        # Base room query – exclude placeholder/non-physical rooms and apply
+        # capacity filter when possible.
+        # -------------------------------------------------------------------
+        placeholders_sql = ", ".join("?" for _ in _EXCLUDED_PLACEHOLDER_ROOMS)
+        capacity_clause = ""
+        params: List[Any] = list(_EXCLUDED_PLACEHOLDER_ROOMS)
+        if min_capacity > 0:
+            capacity_clause = "AND (capacity IS NOT NULL AND capacity >= ?)"
+            params.append(min_capacity)
+        room_query = f"""
+            SELECT room_number, building, capacity
+            FROM rooms
+            WHERE room_number NOT IN ({placeholders_sql})
+              AND LOWER(TRIM(building)) != 'unassigned'
+              {capacity_clause}
         """
-        cur.execute(
-            overlap_sql,
-            (
-                room_number,
-                request_date.isoformat(),
-                request_date.isoformat(),
-                weekday,
-                norm_start,
-                norm_end,
-            ),
+        cur.execute(room_query, params)
+        all_rooms = [dict(row) for row in cur.fetchall()]
+
+        available_rooms: List[Dict[str, Any]] = []
+
+        # -------------------------------------------------------------------
+        # For each room, check for overlapping timetable entries
+        # -------------------------------------------------------------------
+        for room in all_rooms:
+            room_number = room["room_number"]
+            overlap_sql = """
+                SELECT 1
+                FROM timetable_entries
+                WHERE room_number = ?
+                  AND (effective_start_date IS NULL OR effective_start_date <= ?)
+                  AND (effective_end_date IS NULL OR effective_end_date >= ?)
+                  AND day = ?
+                  AND NOT (
+                      end_time <= ?   -- existing class ends before our start
+                      OR start_time >= ?   -- existing class starts after our end
+                  )
+                LIMIT 1;
+            """
+            cur.execute(
+                overlap_sql,
+                (
+                    room_number,
+                    request_date.isoformat(),
+                    request_date.isoformat(),
+                    weekday,
+                    norm_start,
+                    norm_end,
+                ),
+            )
+            conflict = cur.fetchone()
+            if not conflict:
+                available_rooms.append(room)
+
+        warning_msg = _get_unresolved_slot_warning(
+            cur, request_date, weekday, norm_start, norm_end
         )
-        conflict = cur.fetchone()
-        if not conflict:
-            available_rooms.append(room)
+        if warning_msg and available_rooms:
+            for room in available_rooms:
+                room["warning"] = warning_msg
 
-    warning_msg = _get_unresolved_slot_warning(
-        cur, request_date, weekday, norm_start, norm_end
-    )
-    if warning_msg and available_rooms:
-        for room in available_rooms:
-            room["warning"] = warning_msg
+    finally:
+        conn.close()
 
-    conn.close()
     available_rooms.sort(key=lambda r: r["room_number"])
     return available_rooms
 

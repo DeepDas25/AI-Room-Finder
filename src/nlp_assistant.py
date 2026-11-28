@@ -25,7 +25,12 @@ from src.room_recommender import (
     recommend_rooms,
     VALID_CAMPUS_NODES,
 )
-from src.room_catalog import check_date_coverage, get_data_coverage, UNMAPPED_COMPUTER_LABS
+from src.room_catalog import (
+    check_date_coverage,
+    check_time_coverage,
+    get_data_coverage,
+    UNMAPPED_COMPUTER_LABS,
+)
 
 
 @dataclass
@@ -130,10 +135,28 @@ def _check_ambiguity(text: str) -> bool:
 
 
 def _extract_buildings(text: str) -> Tuple[Optional[str], Optional[str]]:
-    """Extract (filter_building, preferred_building) from text."""
+    """Extract (filter_building, preferred_building) from text.
+
+    Special case: the token ``im`` (bare, case-insensitive, 2 characters) is
+    only recognised as the IM building when it is explicitly preceded by a
+    preposition (in, at, near, around, etc.) within 20 characters.  Without this
+    guard, verb phrases such as *"im looking for a room"* (informal spelling of
+    "I'm") falsely trigger an IM building match.
+    """
+    _IM_PREPOSITION = re.compile(
+        r"\b(?:in|at|near|around|close\s+to|next\s+to|adjacent\s+to)\s*$",
+        re.IGNORECASE,
+    )
+
     identified: List[Tuple[str, int, int]] = []
     for code, pat in _BUILDING_PATTERNS:
         for m in pat.finditer(text):
+            matched_text = m.group(0)
+            # Suppress bare 'im' matches that are not preceded by a preposition.
+            if code == "IM" and matched_text.lower() == "im":
+                preceding_20 = text[max(0, m.start() - 20):m.start()]
+                if not _IM_PREPOSITION.search(preceding_20):
+                    continue
             identified.append((code, m.start(), m.end()))
 
     if not identified:
@@ -208,22 +231,45 @@ def _check_unrecognized_building(text: str) -> Optional[str]:
 
 
 def _extract_capacity(text: str) -> int:
-    """Extract minimum capacity required. Default is 0."""
+    """Extract minimum capacity required. Default is 0.
+
+    Returns:
+        int: Extracted capacity (0 if none found).
+
+    Raises:
+        ValueError: If the requested capacity is unreasonably large (> 9999).
+    """
+    _MAX_REASONABLE_CAPACITY = 9999
+
     pat_for = re.search(
-        r"\b(?:for|capacity(?:\s+of)?|seats?|holds?|at\s+least|min(?:imum)?)\s*(\d{1,3})\b(?!\s*(?:hours?|hrs?|minutes?|mins?|am|pm|:))",
+        r"\b(?:for|capacity(?:\s+of)?|seats?|holds?|at\s+least|min(?:imum)?)\s*(\d+)\b(?!\s*(?:hours?|hrs?|minutes?|mins?|am|pm|:))",
         text,
         re.IGNORECASE,
     )
     if pat_for:
-        return int(pat_for.group(1))
+        val = int(pat_for.group(1))
+        if val > _MAX_REASONABLE_CAPACITY:
+            raise ValueError(
+                f"Requested capacity {val} is unreasonably large. "
+                "Campus rooms seat at most a few hundred people. "
+                "Please check the number and try again."
+            )
+        return val
 
     pat_students = re.search(
-        r"\b(\d{1,3})\s*(?:students?|people|seats?|attendees?|persons?)\b",
+        r"\b(\d+)\s*(?:students?|people|seats?|attendees?|persons?)\b",
         text,
         re.IGNORECASE,
     )
     if pat_students:
-        return int(pat_students.group(1))
+        val = int(pat_students.group(1))
+        if val > _MAX_REASONABLE_CAPACITY:
+            raise ValueError(
+                f"Requested capacity {val} is unreasonably large. "
+                "Campus rooms seat at most a few hundred people. "
+                "Please check the number and try again."
+            )
+        return val
 
     return 0
 
@@ -512,6 +558,36 @@ def _extract_times(text: str, ref_now: datetime.datetime) -> Tuple[str, str]:
     # 1. Extract and validate duration if present
     duration_delta, explicit_duration = _extract_duration(clean_for_time)
 
+    # 0. Handle named time literals: 'noon' (12:00) and 'midnight' (00:00).
+    #    These must be resolved before the numeric range/single-time patterns
+    #    so they produce correct HH:MM values instead of falling through to the
+    #    current-time default.
+    noon_match = re.search(r"\bnoon\b", clean)
+    midnight_match = re.search(r"\bmidnight\b", clean)
+    if noon_match or midnight_match:
+        if noon_match:
+            sh, sm = 12, 0
+        else:
+            sh, sm = 0, 0
+        start_dt = ref_now.replace(hour=sh, minute=sm, second=0, microsecond=0)
+        delta = duration_delta if explicit_duration else datetime.timedelta(minutes=60)
+        end_dt = start_dt + delta
+
+        if explicit_duration and end_dt.date() > start_dt.date():
+            raise ValueError("Requested duration extends beyond the end of the day.")
+
+        if end_dt.date() > start_dt.date():
+            end_t = "23:59"
+        else:
+            end_t = end_dt.strftime("%H:%M")
+
+        if start_dt.strftime("%H:%M") >= end_t:
+            raise ValueError(
+                f"start_time ({start_dt.strftime('%H:%M')}) must be strictly earlier than end_time ({end_t})."
+            )
+
+        return start_dt.strftime("%H:%M"), end_t
+
     # 2. Check for time range pattern ("from 2 to 3", "2 to 3", "from 15 to 10")
     # The pattern is applied to clean_for_time (date strings already removed) so
     # hyphen-separated date components cannot be misidentified as time ranges.
@@ -673,9 +749,68 @@ def process_natural_language_request(
         )
 
     filter_bldg, pref_bldg = _extract_buildings(user_input)
-    capacity = _extract_capacity(user_input)
+    try:
+        capacity = _extract_capacity(user_input)
+    except ValueError as exc:
+        return NLPResponse(
+            status="NEEDS_CLARIFICATION",
+            clarification_prompt=str(exc),
+            error_message=str(exc),
+        )
     room_type = _extract_room_type(user_input)
     equipment = _extract_equipment(user_input)
+
+    # Guard against completely meaningless input that has no actionable content.
+    # A query with neither explicit search criteria nor any room-domain vocabulary
+    # cannot be sensibly handled; silently falling through to the current-time
+    # default would be misleading.
+    #
+    # Strategy: a query passes this guard if it contains ANY of:
+    #   (a) an explicit time, date, building, capacity, room type, or equipment, OR
+    #   (b) a domain keyword that shows clear room-search intent (room, find, available,
+    #       empty, free, booking, etc.) — these queries legitimately default to now+60m.
+    #
+    # Only inputs with NEITHER criterion (pure greetings, random characters, etc.)
+    # are blocked.
+    _DOMAIN_KEYWORDS = re.compile(
+        r"\b(?:room|rooms|classroom|classrooms|lab|labs|hall|halls|venue|venues|"
+        r"find|search|look|looking|available|availability|empty|free|book|booking|"
+        r"reserve|reservation|space|spaces|now|near|nearby|around)\b",
+        re.IGNORECASE,
+    )
+    _has_explicit_time = bool(
+        re.search(r"\b(?:noon|midnight|\d{1,2}(?::\d{2})?\s*(?:am|pm)|from\s+\d|at\s+\d)\b", user_input, re.IGNORECASE)
+    )
+    _has_explicit_date = bool(
+        re.search(
+            r"\b(?:today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
+            r"mon|tue|tues|wed|thu|thurs|fri|sat|sun|\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{4}|"
+            r"january|february|march|april|may|june|july|august|september|october|november|december|"
+            r"jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\b",
+            user_input,
+            re.IGNORECASE,
+        )
+    )
+    _has_any_criterion = (
+        _has_explicit_time
+        or _has_explicit_date
+        or filter_bldg is not None
+        or pref_bldg is not None
+        or capacity > 0
+        or room_type is not None
+        or len(equipment) > 0
+        or bool(_DOMAIN_KEYWORDS.search(user_input))
+    )
+    if not _has_any_criterion:
+        return NLPResponse(
+            status="NEEDS_CLARIFICATION",
+            clarification_prompt=(
+                "I couldn't find enough information to search for a room. "
+                "Please include at least a time (e.g. 'at 10 AM', 'from 2 to 3'), "
+                "a date (e.g. 'today', 'Monday'), a building (e.g. 'in EB2'), "
+                "or a room requirement (e.g. 'for 30 students', 'with projector')."
+            ),
+        )
 
     parsed_slots = {
         "preferred_building": pref_bldg,
@@ -727,7 +862,12 @@ def process_natural_language_request(
     if cov_warning and cov_warning not in nlp_warnings:
         nlp_warnings.append(cov_warning)
 
-    # 2. LRC computer labs silently excluded when include_unmapped_buildings=False
+    # 2. Time slot outside timetable coverage hours (09:00–16:50)
+    time_cov_warning = check_time_coverage(start_time, end_time)
+    if time_cov_warning and time_cov_warning not in nlp_warnings:
+        nlp_warnings.append(time_cov_warning)
+
+    # 3. LRC computer labs silently excluded when include_unmapped_buildings=False
     if not include_unmapped_buildings:
         coverage = get_data_coverage()
         lrc_labs = coverage["unmapped_computer_labs"]
