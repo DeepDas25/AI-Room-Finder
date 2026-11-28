@@ -137,11 +137,12 @@ def _check_ambiguity(text: str) -> bool:
 def _extract_buildings(text: str) -> Tuple[Optional[str], Optional[str]]:
     """Extract (filter_building, preferred_building) from text.
 
-    Special case: the token ``im`` (bare, case-insensitive, 2 characters) is
-    only recognised as the IM building when it is explicitly preceded by a
-    preposition (in, at, near, around, etc.) within 20 characters.  Without this
-    guard, verb phrases such as *"im looking for a room"* (informal spelling of
-    "I'm") falsely trigger an IM building match.
+    Special case: lowercase ``im`` (not uppercase ``IM``) is only recognised as
+    the IM building when explicitly preceded by a location preposition (in, at,
+    near, around, etc.) within 20 characters.  Without this guard, informal
+    contractions such as *"im looking for a room"* falsely trigger an IM
+    building match, whereas uppercase ``IM`` (e.g. *"room IM tomorrow"*,
+    *"IM-102 free tomorrow"*) is always recognised.
     """
     _IM_PREPOSITION = re.compile(
         r"\b(?:in|at|near|around|close\s+to|next\s+to|adjacent\s+to)\s*$",
@@ -152,8 +153,8 @@ def _extract_buildings(text: str) -> Tuple[Optional[str], Optional[str]]:
     for code, pat in _BUILDING_PATTERNS:
         for m in pat.finditer(text):
             matched_text = m.group(0)
-            # Suppress bare 'im' matches that are not preceded by a preposition.
-            if code == "IM" and matched_text.lower() == "im":
+            # Suppress lowercase 'im' matches that are not preceded by a preposition.
+            if code == "IM" and matched_text.lower() == "im" and matched_text != "IM":
                 preceding_20 = text[max(0, m.start() - 20):m.start()]
                 if not _IM_PREPOSITION.search(preceding_20):
                     continue
@@ -184,10 +185,10 @@ def _check_unrecognized_building(text: str) -> Optional[str]:
 
     Returns the unrecognized building name if detected, or None.
     """
+    filter_b, pref_b = _extract_buildings(text)
+    if filter_b or pref_b:
+        return None
     clean = text.lower()
-    for _, pat in _BUILDING_PATTERNS:
-        if pat.search(clean):
-            return None
 
     # 1. Explicit unmapped campus venues like LRC / Library
     lrc_match = re.search(r"\b(lrc|learning\s+resource\s+cent(?:re|er)|library)\b", clean)
@@ -233,6 +234,10 @@ def _check_unrecognized_building(text: str) -> Optional[str]:
 def _extract_capacity(text: str) -> int:
     """Extract minimum capacity required. Default is 0.
 
+    Date expressions (ISO, DMY, and month-name dates) are stripped before
+    matching so that queries like ``"for 2026-12-01"``, ``"for 1 dec 2026"``,
+    or ``"for 15 december"`` are never misread as student capacities.
+
     Returns:
         int: Extracted capacity (0 if none found).
 
@@ -240,10 +245,21 @@ def _extract_capacity(text: str) -> int:
         ValueError: If the requested capacity is unreasonably large (> 9999).
     """
     _MAX_REASONABLE_CAPACITY = 9999
+    month_names_re = "|".join(_MONTHS.keys())
+    clean_for_cap = re.sub(
+        r"\b\d{4}[-/]\d{1,2}[-/]\d{1,2}\b"
+        r"|\b\d{1,2}[-/]\d{1,2}[-/]\d{2,4}\b"
+        r"|\b\d{1,2}[-/]\d{1,2}\b"
+        r"|\b(?:the\s+)?\d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?(?:" + month_names_re + r")(?:\s*,?\s*\d{4})?\b"
+        r"|\b(?:" + month_names_re + r")\s+\d{1,2}(?:st|nd|rd|th)?(?:\s*,?\s*\d{4})?\b",
+        " ",
+        text,
+        flags=re.IGNORECASE,
+    )
 
     pat_for = re.search(
-        r"\b(?:for|capacity(?:\s+of)?|seats?|holds?|at\s+least|min(?:imum)?)\s*(\d+)\b(?!\s*(?:hours?|hrs?|minutes?|mins?|am|pm|:))",
-        text,
+        r"\b(?:for|capacity(?:\s+of)?|seats?|holds?|at\s+least|min(?:imum)?)\s*(\d+)\b(?!\s*(?:hours?|hrs?|minutes?|mins?|am|pm|:|[-/]\d))",
+        clean_for_cap,
         re.IGNORECASE,
     )
     if pat_for:
@@ -258,7 +274,7 @@ def _extract_capacity(text: str) -> int:
 
     pat_students = re.search(
         r"\b(\d+)\s*(?:students?|people|seats?|attendees?|persons?)\b",
-        text,
+        clean_for_cap,
         re.IGNORECASE,
     )
     if pat_students:
@@ -480,7 +496,7 @@ def _extract_duration(text: str) -> Tuple[Optional[datetime.timedelta], bool]:
 
 
 def _parse_time_token(token: str, default_meridiem: Optional[str] = None) -> Tuple[int, int]:
-    """Parse string like '2', '2:30', '2pm', '14:00' into (hour, minute).
+    """Parse string like '2', '2:30', '2pm', '14:00', 'noon', 'midnight' into (hour, minute).
 
     Raises:
         ValueError: If time format, hour, or minute is invalid.
@@ -488,6 +504,11 @@ def _parse_time_token(token: str, default_meridiem: Optional[str] = None) -> Tup
     token = token.strip().lower()
     if not token:
         raise ValueError("Time string cannot be empty.")
+
+    if token == "noon":
+        return 12, 0
+    if token == "midnight":
+        return 0, 0
 
     meridiem = None
     if token.endswith("am"):
@@ -558,41 +579,11 @@ def _extract_times(text: str, ref_now: datetime.datetime) -> Tuple[str, str]:
     # 1. Extract and validate duration if present
     duration_delta, explicit_duration = _extract_duration(clean_for_time)
 
-    # 0. Handle named time literals: 'noon' (12:00) and 'midnight' (00:00).
-    #    These must be resolved before the numeric range/single-time patterns
-    #    so they produce correct HH:MM values instead of falling through to the
-    #    current-time default.
-    noon_match = re.search(r"\bnoon\b", clean)
-    midnight_match = re.search(r"\bmidnight\b", clean)
-    if noon_match or midnight_match:
-        if noon_match:
-            sh, sm = 12, 0
-        else:
-            sh, sm = 0, 0
-        start_dt = ref_now.replace(hour=sh, minute=sm, second=0, microsecond=0)
-        delta = duration_delta if explicit_duration else datetime.timedelta(minutes=60)
-        end_dt = start_dt + delta
-
-        if explicit_duration and end_dt.date() > start_dt.date():
-            raise ValueError("Requested duration extends beyond the end of the day.")
-
-        if end_dt.date() > start_dt.date():
-            end_t = "23:59"
-        else:
-            end_t = end_dt.strftime("%H:%M")
-
-        if start_dt.strftime("%H:%M") >= end_t:
-            raise ValueError(
-                f"start_time ({start_dt.strftime('%H:%M')}) must be strictly earlier than end_time ({end_t})."
-            )
-
-        return start_dt.strftime("%H:%M"), end_t
-
-    # 2. Check for time range pattern ("from 2 to 3", "2 to 3", "from 15 to 10")
+    # 2. Check for time range pattern ("from 2 to 3", "from 11 to noon", "from noon to 2 pm")
     # The pattern is applied to clean_for_time (date strings already removed) so
     # hyphen-separated date components cannot be misidentified as time ranges.
     range_pat = re.search(
-        r"(?:from\s+)?(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\s*(?:to|–|-)\s*(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\b(?!\s*(?:students?|people|seats?|attendees?|persons?))",
+        r"(?:\bfrom\s+)?\b(noon|midnight|\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\s*(?:to|–|-)\s*(noon|midnight|\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\b(?!\s*(?:students?|people|seats?|attendees?|persons?))",
         clean_for_time,
     )
     if range_pat:
@@ -604,7 +595,7 @@ def _extract_times(text: str, ref_now: datetime.datetime) -> Tuple[str, str]:
         t1_has_meridiem = "am" in t1_raw or "pm" in t1_raw
 
         inherited = None
-        if not t1_has_meridiem:
+        if not t1_has_meridiem and t1_raw not in ("noon", "midnight") and t2_raw not in ("noon", "midnight"):
             if t2_has_pm:
                 t1_num = int(t1_raw.split(":")[0])
                 t2_clean = t2_raw.replace("pm", "").strip()
@@ -624,14 +615,14 @@ def _extract_times(text: str, ref_now: datetime.datetime) -> Tuple[str, str]:
 
         return f"{h1:02d}:{m1:02d}", f"{h2:02d}:{m2:02d}"
 
-    # 3. Check for single start time with "at" or explicit time formatting
+    # 3. Check for single start time with "at" or explicit time formatting (including noon/midnight)
     # Applied to the original clean text so "at 10 AM" after a date still matches.
     single_at = re.search(
-        r"\bat\s+(\d{1,2}(?::\d{2})?(?:\s*(?:am|pm))?)\b(?!\s*(?:students?|people|seats?|attendees?|persons?|capacity))",
+        r"\bat\s+(noon|midnight|\d{1,2}(?::\d{2})?(?:\s*(?:am|pm))?)\b(?!\s*(?:students?|people|seats?|attendees?|persons?|capacity))",
         clean,
     )
     explicit_time = re.search(
-        r"\b(\d{1,2}:\d{2}(?:\s*(?:am|pm))?|\d{1,2}\s*(?:am|pm))\b(?!\s*(?:students?|people|seats?|attendees?|persons?))",
+        r"\b(noon|midnight|\d{1,2}:\d{2}(?:\s*(?:am|pm))?|\d{1,2}\s*(?:am|pm))\b(?!\s*(?:students?|people|seats?|attendees?|persons?))",
         clean_for_time,
     )
 

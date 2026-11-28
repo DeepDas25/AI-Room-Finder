@@ -760,6 +760,81 @@ class TestNLPAssistant(unittest.TestCase):
             f"Unexpected time-coverage warning for normal slot: {time_cov_warnings}"
         )
 
+    # -----------------------------------------------------------------------
+    # Phase 2F.9 Regression Tests — Noon Ranges, Date-vs-Capacity, IM Building
+    # -----------------------------------------------------------------------
+
+    @patch("src.nlp_assistant.recommend_rooms", return_value=[])
+    def test_noon_and_midnight_time_ranges_and_standalone(self, mock_rec):
+        """Phase 2F.9 (1): noon and midnight work in ranges, standalone, and with duration."""
+        cases = [
+            ("Find a room from 11 to noon", "11:00", "12:00"),
+            ("Find a room from noon to 2 pm", "12:00", "14:00"),
+            ("Find a room 11 am to noon", "11:00", "12:00"),
+            ("Find a room at noon", "12:00", "13:00"),
+            ("Find a room at midnight", "00:00", "01:00"),
+            ("Find a room at noon for 2 hours", "12:00", "14:00"),
+        ]
+        for query, exp_start, exp_end in cases:
+            res = process_natural_language_request(query, reference_now=self.ref_now)
+            self.assertEqual(
+                res.status, "SUCCESS",
+                msg=f"Expected SUCCESS for '{query}', got {res.status} ({res.error_message or res.clarification_prompt})",
+            )
+            self.assertEqual(res.query.start_time, exp_start, msg=f"Start mismatch for '{query}'")
+            self.assertEqual(res.query.end_time, exp_end, msg=f"End mismatch for '{query}'")
+
+    @patch("src.nlp_assistant.recommend_rooms", return_value=[])
+    def test_dates_after_for_not_confused_with_capacity(self, mock_rec):
+        """Phase 2F.9 (2): dates following 'for' must not be extracted as student capacity."""
+        cases = [
+            ("find a room for 2026-12-01 from 10:00 to 11:00", "2026-12-01", "10:00", "11:00", 0),
+            ("find a room for 1 dec 2026", "2026-12-01", "10:00", "11:00", 0),
+            ("find a room for 15 december", "2026-12-15", "10:00", "11:00", 0),
+            ("find a room for 15 december for 40 students", "2026-12-15", "10:00", "11:00", 40),
+            ("find a room for 1000 students", "2026-11-18", "10:00", "11:00", 1000),
+            ("find a room capacity 1500", "2026-11-18", "10:00", "11:00", 1500),
+        ]
+        for query, exp_date, exp_start, exp_end, exp_cap in cases:
+            res = process_natural_language_request(query, reference_now=self.ref_now)
+            self.assertEqual(
+                res.status, "SUCCESS",
+                msg=f"Expected SUCCESS for '{query}', got {res.status} ({res.error_message or res.clarification_prompt})",
+            )
+            self.assertEqual(res.query.date, exp_date, msg=f"Date mismatch for '{query}'")
+            self.assertEqual(res.query.start_time, exp_start, msg=f"Start mismatch for '{query}'")
+            self.assertEqual(res.query.end_time, exp_end, msg=f"End mismatch for '{query}'")
+            self.assertEqual(res.query.min_capacity, exp_cap, msg=f"Capacity mismatch for '{query}'")
+
+    @patch("src.nlp_assistant.recommend_rooms", return_value=[])
+    def test_im_building_recognition_and_informal_im_suppression(self, mock_rec):
+        """Phase 2F.9 (3): uppercase IM is recognized everywhere; informal lowercase 'im' is suppressed."""
+        cases = [
+            ("im looking for a room", None, None),
+            ("I'm looking for a room", None, None),
+            ("room IM tomorrow", "IM", None),
+            ("IM-102 free tomorrow", "IM", None),
+            ("Find a room in IM tomorrow", "IM", None),
+            ("Find a room near IM", None, "IM"),
+            ("at Management Block", "IM", None),
+        ]
+        for query, exp_filter, exp_pref in cases:
+            res = process_natural_language_request(query, reference_now=self.ref_now)
+            self.assertEqual(
+                res.status, "SUCCESS",
+                msg=f"Expected SUCCESS for '{query}', got {res.status} ({res.error_message or res.clarification_prompt})",
+            )
+            self.assertEqual(res.query.filter_building, exp_filter, msg=f"filter_building mismatch for '{query}'")
+            self.assertEqual(res.query.preferred_building, exp_pref, msg=f"preferred_building mismatch for '{query}'")
+
+    def test_informal_im_does_not_mask_unknown_building(self):
+        """Phase 2F.9 (3): 'im looking for a room in LRC' must still flag unknown building LRC."""
+        res = process_natural_language_request(
+            "im looking for a room in LRC", reference_now=self.ref_now
+        )
+        self.assertEqual(res.status, "NEEDS_CLARIFICATION")
+        self.assertIn("lrc", res.clarification_prompt.lower())
+
 
 if __name__ == "__main__":
     unittest.main()
