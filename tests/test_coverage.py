@@ -292,7 +292,7 @@ class TestCSPSolverWarnings(unittest.TestCase):
             ),
         ]
         result = self.solver.solve(sessions)
-        date_warnings = [w for w in result.warnings if "timetable coverage" in w]
+        date_warnings = [w for w in result.warnings if "timetable coverage period" in w]
         self.assertEqual(len(date_warnings), 1)
         self.assertIn("2027-01-10", date_warnings[0])
 
@@ -315,7 +315,7 @@ class TestCSPSolverWarnings(unittest.TestCase):
             ),
         ]
         result = self.solver.solve(sessions)
-        date_warnings = [w for w in result.warnings if "timetable coverage" in w]
+        date_warnings = [w for w in result.warnings if "timetable coverage period" in w]
         self.assertEqual(len(date_warnings), 1, "Duplicate out-of-range dates must produce exactly one warning.")
 
 

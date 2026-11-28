@@ -39,7 +39,6 @@ Reused Modules
 
 import datetime
 import pathlib
-import sqlite3
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple, Dict, Any, Set
 
@@ -64,7 +63,6 @@ VALID_CAMPUS_NODES: frozenset = frozenset(CAMPUS_BUILDINGS)  # {'EB1', 'EB2', 'T
 # Centralized Room Metadata, Exclusions, and Physical Venue Alias Groups
 # ---------------------------------------------------------------------------
 from src.room_metadata import (
-    EXCLUDED_PLACEHOLDER_ROOMS as _EXCLUDED_ROOM_CODES,
     PHYSICAL_VENUE_ALIAS_GROUPS as _PHYSICAL_VENUE_ALIAS_GROUPS,
     ALIAS_TO_CANONICAL as _ALIAS_TO_CANONICAL,
 )

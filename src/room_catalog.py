@@ -7,7 +7,7 @@ disclosure across the application.
 
 import datetime
 from pathlib import Path
-from typing import Dict, Any, Optional, Tuple, Set, List
+from typing import Dict, Any, Optional, Tuple, Set
 
 from src.database import get_connection, DEFAULT_DB_PATH
 from src.room_metadata import (

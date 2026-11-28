@@ -188,9 +188,10 @@ class TestAvailabilityEngine(unittest.TestCase):
         self.assertIn("unknown or combined room assignments", warning.lower())
         self.assertIn("manual confirmation", warning.lower())
         self.assertIn("not all listed rooms are affected", warning.lower())
-        # Combined-room entries must not automatically block TB-102 or TB-112
+        # Combined-room entries (TB-102/108) must block TB-102 and TB-108
         mon_3pm_nums = {r["room_number"] for r in rooms_mon_3pm}
-        self.assertIn("TB-102", mon_3pm_nums)
+        self.assertNotIn("TB-102", mon_3pm_nums)
+        self.assertNotIn("TB-108", mon_3pm_nums)
 
         # Thursday 15:00-15:50 overlaps Unassigned
         rooms_thu_3pm = find_available_rooms("2026-08-13", "15:00", "15:50")
@@ -266,6 +267,64 @@ class TestAvailabilityEngine(unittest.TestCase):
         warning = check_time_coverage("16:00", "18:00")
         self.assertIsNotNone(warning)
         self.assertIn("outside", warning.lower())
+
+    def test_no_exact_duplicate_timetable_rows(self):
+        """Data fix 2a: no exact duplicate rows remain in timetable_entries."""
+        import sqlite3
+        from src.database import DEFAULT_DB_PATH
+        conn = sqlite3.connect(f"file:{DEFAULT_DB_PATH}?mode=ro", uri=True)
+        dup_count = conn.execute("""
+            SELECT COUNT(*) FROM (
+                SELECT 1 FROM timetable_entries
+                GROUP BY room_number, day, start_time, end_time, section, subject
+                HAVING COUNT(*) > 1
+            )
+        """).fetchone()[0]
+        conn.close()
+        self.assertEqual(dup_count, 0)
+
+    def test_sem5_sec_a_corrected_entries(self):
+        """Data fix 2b: verify 3 corrected 5th Sem Sec A (CSE) rows in DB."""
+        import sqlite3
+        from src.database import DEFAULT_DB_PATH
+        conn = sqlite3.connect(f"file:{DEFAULT_DB_PATH}?mode=ro", uri=True)
+        r648 = conn.execute("SELECT room_number FROM timetable_entries WHERE entry_id=648").fetchone()
+        r677 = conn.execute("SELECT room_number FROM timetable_entries WHERE entry_id=677").fetchone()
+        wed_11_tb105 = conn.execute("""
+            SELECT COUNT(*) FROM timetable_entries
+            WHERE section='Sec A (CSE)' AND day='Wednesday' AND start_time='11:00' AND room_number='TB-105'
+        """).fetchone()[0]
+        conn.close()
+        self.assertEqual(r648[0], "EB1-102")
+        self.assertEqual(r677[0], "TB-105")
+        self.assertEqual(wed_11_tb105, 1)
+
+    def test_combined_placeholder_blocks_component_rooms(self):
+        """Item 3: TB-102/108 blocks TB-102 & TB-108; TB-102/112 blocks TB-102 & TB-112."""
+        # Monday 15:00-15:50 has TB-102/108
+        mon_3pm = find_available_rooms("2026-08-10", "15:00", "15:50")
+        mon_3pm_nums = {r["room_number"] for r in mon_3pm}
+        self.assertNotIn("TB-102", mon_3pm_nums)
+        self.assertNotIn("TB-108", mon_3pm_nums)
+        self.assertIn("TB-102/108", mon_3pm[0].get("warning", ""))
+
+        # Check a slot with TB-102/112 in DB
+        import sqlite3
+        from src.database import DEFAULT_DB_PATH
+        conn = sqlite3.connect(f"file:{DEFAULT_DB_PATH}?mode=ro", uri=True)
+        row = conn.execute(
+            "SELECT day, start_time, end_time FROM timetable_entries WHERE room_number='TB-102/112' LIMIT 1"
+        ).fetchone()
+        conn.close()
+        self.assertIsNotNone(row)
+        # Map weekday name to a date in coverage (2026-08-10 is Monday)
+        day_offset = {"Monday": 0, "Tuesday": 1, "Wednesday": 2, "Thursday": 3, "Friday": 4}[row[0]]
+        import datetime
+        target_date = (datetime.date(2026, 8, 10) + datetime.timedelta(days=day_offset)).isoformat()
+        avail = find_available_rooms(target_date, row[1], row[2])
+        avail_nums = {r["room_number"] for r in avail}
+        self.assertNotIn("TB-102", avail_nums)
+        self.assertNotIn("TB-112", avail_nums)
 
 
 if __name__ == "__main__":

@@ -835,6 +835,23 @@ class TestNLPAssistant(unittest.TestCase):
         self.assertEqual(res.status, "NEEDS_CLARIFICATION")
         self.assertIn("lrc", res.clarification_prompt.lower())
 
+    @patch("src.nlp_assistant.recommend_rooms", return_value=[])
+    def test_capacity_not_confused_with_time_range(self, mock_rec):
+        """Time ranges after 'for' ('for 2 to 3 pm', 'for 10 to 11 am') must not become capacity."""
+        res1 = process_natural_language_request("room for 2 to 3 pm", reference_now=self.ref_now)
+        self.assertEqual(res1.status, "SUCCESS")
+        self.assertEqual(res1.query.min_capacity, 0)
+        self.assertEqual((res1.query.start_time, res1.query.end_time), ("14:00", "15:00"))
+
+        res2 = process_natural_language_request("room for 10 to 11 am", reference_now=self.ref_now)
+        self.assertEqual(res2.status, "SUCCESS")
+        self.assertEqual(res2.query.min_capacity, 0)
+        self.assertEqual((res2.query.start_time, res2.query.end_time), ("10:00", "11:00"))
+
+        self.assertEqual(_extract_capacity("room for 40 students"), 40)
+        self.assertEqual(_extract_capacity("room for 30"), 30)
+        self.assertEqual(_extract_capacity("seats 40"), 40)
+
 
 if __name__ == "__main__":
     unittest.main()

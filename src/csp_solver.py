@@ -12,17 +12,18 @@ Implements:
 from dataclasses import dataclass, field
 import datetime
 import pathlib
-import sqlite3
 import time
 from typing import List, Dict, Set, Optional, Any, Tuple
 
 # Import the existing availability engine without modifying it
 from src.availability_engine import find_available_rooms
-from src.room_metadata import (
-    EXCLUDED_PLACEHOLDER_ROOMS,
-    PHYSICAL_ALIASES_MAP,
+from src.room_metadata import PHYSICAL_ALIASES_MAP
+from src.room_catalog import (
+    load_room_catalog,
+    check_room_requirements,
+    check_date_coverage,
+    check_time_coverage,
 )
-from src.room_catalog import load_room_catalog, check_room_requirements, check_date_coverage
 
 BASE_DIR = pathlib.Path(__file__).resolve().parent.parent
 DB_PATH = BASE_DIR / "data" / "room_finder.db"
@@ -220,15 +221,22 @@ class CSPSolver:
                 raise ValueError(f"Duplicate session_id detected: '{s.session_id}'.")
             seen_ids.add(s.session_id)
 
-        # Collect per-session date-coverage warnings
+        # Collect per-session date-coverage and time-coverage warnings
         solve_warnings: List[str] = []
         seen_dates: Set[str] = set()
+        seen_slots: Set[Tuple[str, str]] = set()
         for s in sessions:
             if s.date not in seen_dates:
                 seen_dates.add(s.date)
                 w = check_date_coverage(s.date)
                 if w and w not in solve_warnings:
                     solve_warnings.append(w)
+            slot = (s.start_time, s.end_time)
+            if slot not in seen_slots:
+                seen_slots.add(slot)
+                tw = check_time_coverage(s.start_time, s.end_time)
+                if tw and tw not in solve_warnings:
+                    solve_warnings.append(tw)
 
         # Load valid physical rooms with complete metadata (34 rooms)
         valid_rooms = self._get_valid_physical_rooms()

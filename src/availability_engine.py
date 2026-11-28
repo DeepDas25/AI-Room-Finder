@@ -176,15 +176,24 @@ def find_available_rooms(
 
         available_rooms: List[Dict[str, Any]] = []
 
+        # Combined placeholder rooms that must also block their component physical rooms
+        _combined_room_aliases = {
+            "TB-102": ("TB-102", "TB-102/108", "TB-102/112"),
+            "TB-108": ("TB-108", "TB-102/108"),
+            "TB-112": ("TB-112", "TB-102/112"),
+        }
+
         # -------------------------------------------------------------------
         # For each room, check for overlapping timetable entries
         # -------------------------------------------------------------------
         for room in all_rooms:
             room_number = room["room_number"]
-            overlap_sql = """
+            rooms_to_check = _combined_room_aliases.get(room_number, (room_number,))
+            room_ph = ", ".join("?" for _ in rooms_to_check)
+            overlap_sql = f"""
                 SELECT 1
                 FROM timetable_entries
-                WHERE room_number = ?
+                WHERE room_number IN ({room_ph})
                   AND (effective_start_date IS NULL OR effective_start_date <= ?)
                   AND (effective_end_date IS NULL OR effective_end_date >= ?)
                   AND day = ?
@@ -197,7 +206,7 @@ def find_available_rooms(
             cur.execute(
                 overlap_sql,
                 (
-                    room_number,
+                    *rooms_to_check,
                     request_date.isoformat(),
                     request_date.isoformat(),
                     weekday,

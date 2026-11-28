@@ -32,6 +32,7 @@ def _build_fixture_db(tmp_path: pathlib.Path) -> pathlib.Path:
         INSERT INTO rooms (room_number, building, capacity, room_type, equipment)
         VALUES
             ('TB-102', 'Technology Block', 80, 'Classroom', 'AC, Smartboard, Wi-Fi, Power sockets'),
+            ('TB-104', 'Technology Block', 80, 'Classroom', 'AC, Smartboard, Wi-Fi, Power sockets'),
             ('TB-109', 'Technology Block', 80, 'Classroom', 'AC, Smartboard, Wi-Fi, Power sockets'),
             ('TB-102/108', 'Technology Block', NULL, NULL, NULL)
     """)
@@ -74,7 +75,7 @@ class TestWarningPropagation(unittest.TestCase):
         """RecommendedRoom.warnings is empty when no unresolved entries overlap."""
         q = RecommendationQuery(date="2026-08-10", start_time="11:00", end_time="11:50")
         results = recommend_rooms(q, db_path=self.db)
-        self.assertEqual(len(results), 2)
+        self.assertEqual(len(results), 3)
         for r in results:
             self.assertEqual(r.warnings, [])
 

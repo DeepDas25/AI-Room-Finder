@@ -29,7 +29,6 @@ from src.room_catalog import (
     check_date_coverage,
     check_time_coverage,
     get_data_coverage,
-    UNMAPPED_COMPUTER_LABS,
 )
 
 
@@ -258,7 +257,7 @@ def _extract_capacity(text: str) -> int:
     )
 
     pat_for = re.search(
-        r"\b(?:for|capacity(?:\s+of)?|seats?|holds?|at\s+least|min(?:imum)?)\s*(\d+)\b(?!\s*(?:hours?|hrs?|minutes?|mins?|am|pm|:|[-/]\d))",
+        r"\b(?:for|capacity(?:\s+of)?|seats?|holds?|at\s+least|min(?:imum)?)\s*(\d+)\b(?!\s*(?:hours?|hrs?|minutes?|mins?|am|pm|:|to\b|[-–]|[-/]\d))",
         clean_for_cap,
         re.IGNORECASE,
     )

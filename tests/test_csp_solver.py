@@ -527,6 +527,16 @@ class TestCSPSolver(unittest.TestCase):
         self.assertEqual(result.metrics["backtracks"], 0)
         self.assertIn("feasibility pre-check", result.reason.lower())
 
+    def test_csp_time_coverage_warning(self):
+        """Item 4: CSP solver emits time-coverage warning for evening sessions."""
+        session = SessionRequest("EVENING_1", "2026-08-10", "21:00", "22:00", 30, "Classroom")
+        result = self.solver.solve([session])
+        self.assertEqual(result.status, "SUCCESS")
+        self.assertTrue(
+            any("timetable coverage hours" in w.lower() for w in result.warnings),
+            f"Expected time-coverage warning, got: {result.warnings}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
