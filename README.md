@@ -385,15 +385,33 @@ AI_project/
 
 ### Clone or Open the Workspace
 ```bash
-cd C:\Users\deepa\OneDrive\Desktop\AI_project
+cd C:\Users\91772\Downloads\aiproject\AI-Room-Finder
 ```
 
-### Verify Environment
-No third-party packages or heavy dependencies are required; the entire system runs strictly on the **Python standard library**.
+### Install Web Interface Dependency
+The core engines remain standard-library only. The interactive UI needs Flask:
+
+```bash
+pip install -r requirements.txt
+```
 
 ---
 
 ## 13. How to Run
+
+### 0. Launch the Web Interface (recommended)
+```bash
+python app.py
+```
+Then open **http://127.0.0.1:5000** in your browser.
+
+The interface includes:
+- **Natural language search** (wired to `nlp_assistant`)
+- **Structured recommendations** (wired to `room_recommender`)
+- **Availability checks** (wired to `availability_engine`)
+- **Campus A\* routing** with live map highlight
+- **CSP multi-session allocation**
+- **Room inventory** browser
 
 ### 1. Initialize or Verify the Database Foundation
 ```bash

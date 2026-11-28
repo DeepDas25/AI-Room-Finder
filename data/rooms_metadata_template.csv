@@ -44,3 +44,4 @@ room_id,room_number,building,capacity,room_type,equipment,notes
 43,Unassigned,Unassigned,,,,
 44,Unspecified / TBD,Unassigned,,,,
 45,IM Amphitheatre,Campus Amphitheatres,100,Seminar Room,"Projector,AC,Smartboard,Wi-Fi,Power sockets",
+46,TB-110,Technology Block (TB),80,Classroom,"AC,Smartboard,Wi-Fi,Power sockets",Always free - no timetable bookings

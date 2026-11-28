@@ -1,0 +1,439 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RoomFinder — AI Campus Room Availability &amp; Routing</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700;12..96,800&family=Figtree:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}" />
+</head>
+<body>
+  <div class="atmosphere" id="atmosphere" aria-hidden="true">
+    <div class="atmosphere-stage" id="atmosphere-stage">
+      <div class="atmosphere-photo"></div>
+    </div>
+    <div class="atmosphere-light"></div>
+    <div class="atmosphere-scan"></div>
+    <div class="atmosphere-particles">
+      <span></span><span></span><span></span><span></span><span></span>
+      <span></span><span></span><span></span><span></span><span></span>
+    </div>
+    <div class="atmosphere-veil"></div>
+  </div>
+
+  <header class="topbar">
+    <a class="brand" href="#top">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <span class="brand-name">RoomFinder</span>
+      <span class="brand-tag">AI Campus</span>
+    </a>
+    <nav class="nav" aria-label="Primary">
+      <a href="#search">Ask AI</a>
+      <a href="#tools">AI Engines</a>
+      <a href="#campus">Campus Map</a>
+      <a href="#inventory">Rooms &amp; Schedules</a>
+    </nav>
+  </header>
+
+  <main id="top">
+    <!-- Hero & Natural Language Search -->
+    <section class="hero" id="search">
+      <p class="eyebrow">NLP · Multi-Criteria Recommender · A* Routing · CSP Solver</p>
+      <h1 class="brand-hero">RoomFinder</h1>
+      <p class="lede">
+        Ask in plain English to find free classrooms, compute A* walking routes across
+        EB1, EB2, TB &amp; IM, or solve multi-session room allocations without conflicts.
+      </p>
+
+      <form class="nlp-form" id="nlp-form" autocomplete="off">
+        <label class="sr-only" for="nlp-input">Natural language room search</label>
+        <div class="nlp-shell">
+          <input
+            id="nlp-input"
+            name="query"
+            type="text"
+            placeholder="e.g. Find a classroom for 40 near EB2 Monday from 2 to 3 with a projector"
+            required
+          />
+          <button type="submit" class="btn-primary" id="nlp-submit">Find rooms</button>
+        </div>
+
+        <div class="search-controls">
+          <label class="clock-control" title="Optional reference clock used for relative words like 'now', 'today', or 'tomorrow'">
+            <span>Reference time (for “now / today”):</span>
+            <input type="datetime-local" id="reference-now" />
+            <button type="button" class="link-btn" id="reset-clock">Use live time</button>
+          </label>
+          <label class="toggle-inline">
+            <input type="checkbox" id="nlp-include-unmapped" />
+            <span>Include unmapped venues (LRC002, LRC007)</span>
+          </label>
+        </div>
+      </form>
+
+      <div class="chips" id="example-chips" aria-label="Example natural language queries">
+        <button type="button" data-query="Find an empty room in EB2 on Monday from 9 to 10">EB2 Mon 9–10</button>
+        <button type="button" data-query="Find a classroom for 40 near EB2 on Monday from 2 to 3 with smartboard">Near EB2 · 40 seats · Smartboard</button>
+        <button type="button" data-query="Find a computer lab on Wednesday from 11 to 12 with projector">CS Lab Wed 11–12</button>
+        <button type="button" data-query="Find a seminar room for 80 on Monday from 2 to 3">Seminar Room (80+)</button>
+        <button type="button" data-query="Find an empty room in this building on Monday from 2 to 3">Test clarification</button>
+      </div>
+
+      <div class="pulse-stats" aria-label="Campus dataset overview">
+        <div class="stat-pill">
+          <strong>{{ stats.rooms }}</strong>
+          <span>Physical rooms</span>
+        </div>
+        <div class="stat-pill">
+          <strong>{{ stats.timetable_entries }}</strong>
+          <span>Timetable bookings</span>
+        </div>
+        <div class="stat-pill">
+          <strong>{{ stats.buildings|length }}</strong>
+          <span>Campus blocks (EB1 · EB2 · TB · IM)</span>
+        </div>
+        <div class="stat-pill">
+          <strong>Mon–Fri</strong>
+          <span>{{ stats.effective_start or '2026-08-03' }} to {{ stats.effective_end or '2026-12-15' }}</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Search / Query Results -->
+    <section class="results-panel" id="results" hidden>
+      <div class="results-head">
+        <div>
+          <h2 id="results-title">Results</h2>
+          <p id="results-meta"></p>
+        </div>
+        <button type="button" class="btn-ghost btn-sm" id="clear-results">Clear</button>
+      </div>
+
+      <div id="parsed-slots" class="parsed-slots" hidden></div>
+      <div id="clarification" class="clarification" hidden></div>
+
+      <h3 class="results-subhead" id="free-heading">Available rooms</h3>
+      <div id="results-list" class="results-list"></div>
+      <p id="results-empty" class="empty" hidden>No free rooms matched all constraints for this time window.</p>
+
+      <h3 class="results-subhead is-busy-head" id="busy-heading" hidden>Booked in this slot</h3>
+      <div id="busy-list" class="results-list busy-list" hidden></div>
+      <p id="results-error" class="error-banner" hidden></p>
+    </section>
+
+    <!-- AI Engines Workbench -->
+    <section class="tools" id="tools">
+      <header class="section-head">
+        <h2>AI Engines Workbench</h2>
+        <p>Run each core engine directly: structured recommendations, slot availability, A* campus routing, CSP multi-session allocation, and timetable lookup.</p>
+      </header>
+
+      <div class="tool-tabs" role="tablist">
+        <button type="button" class="tab is-active" role="tab" aria-selected="true" data-tab="recommend">Recommender</button>
+        <button type="button" class="tab" role="tab" aria-selected="false" data-tab="availability">Availability</button>
+        <button type="button" class="tab" role="tab" aria-selected="false" data-tab="route">A* Route</button>
+        <button type="button" class="tab" role="tab" aria-selected="false" data-tab="allocate">CSP Allocator</button>
+        <button type="button" class="tab" role="tab" aria-selected="false" data-tab="timetable">Timetable Explorer</button>
+      </div>
+
+      <div class="tool-panels">
+        <!-- Recommend -->
+        <form class="tool-panel is-active" id="panel-recommend" data-panel="recommend">
+          <div class="grid-3">
+            <label>Date
+              <input type="date" name="date" required />
+            </label>
+            <label>Start time
+              <input type="time" name="start_time" value="14:00" required />
+            </label>
+            <label>End time
+              <input type="time" name="end_time" value="15:00" required />
+            </label>
+            <label>Min capacity
+              <input type="number" name="min_capacity" min="0" value="40" />
+            </label>
+            <label>Near building (ranks by A* distance)
+              <select name="preferred_building">
+                <option value="">Campus-wide (no distance bias)</option>
+                {% for b in stats.buildings %}<option value="{{ b }}">{{ b }}</option>{% endfor %}
+              </select>
+            </label>
+            <label>Only in building (strict filter)
+              <select name="filter_building">
+                <option value="">All buildings</option>
+                {% for b in stats.buildings %}<option value="{{ b }}">{{ b }}</option>{% endfor %}
+              </select>
+            </label>
+            <label>Room type
+              <select name="required_room_type">
+                <option value="">Any type</option>
+                {% for rt in stats.room_types %}<option value="{{ rt }}">{{ rt }}</option>{% endfor %}
+              </select>
+            </label>
+          </div>
+
+          <div class="equip-group">
+            <span class="field-label">Required equipment</span>
+            <div class="equip-pills" id="recommend-equipment">
+              {% for eq in stats.equipment_options %}
+              <label class="equip-pill">
+                <input type="checkbox" name="required_equipment" value="{{ eq }}" />
+                <span>{{ eq }}</span>
+              </label>
+              {% endfor %}
+            </div>
+          </div>
+
+          <div class="panel-footer">
+            <label class="toggle-inline dark-ink">
+              <input type="checkbox" name="include_unmapped_buildings" />
+              <span>Include unmapped venues (LRC002, LRC007)</span>
+            </label>
+            <button type="submit" class="btn-primary">Recommend rooms</button>
+          </div>
+        </form>
+
+        <!-- Availability -->
+        <form class="tool-panel" id="panel-availability" data-panel="availability" hidden>
+          <div class="grid-3">
+            <label>Date
+              <input type="date" name="date" required />
+            </label>
+            <label>Start time
+              <input type="time" name="start_time" value="09:00" required />
+            </label>
+            <label>End time
+              <input type="time" name="end_time" value="09:50" required />
+            </label>
+            <label>Min capacity
+              <input type="number" name="min_capacity" min="0" value="0" />
+            </label>
+            <label>Building filter (optional)
+              <select name="building">
+                <option value="">All campus buildings</option>
+                {% for b in stats.buildings %}<option value="{{ b }}">{{ b }}</option>{% endfor %}
+              </select>
+            </label>
+          </div>
+          <div class="panel-footer">
+            <span class="tool-hint">Deterministic interval check with IET Amphitheatre / EB-006 alias deduplication.</span>
+            <button type="submit" class="btn-primary">Check availability</button>
+          </div>
+        </form>
+
+        <!-- A* Route -->
+        <form class="tool-panel" id="panel-route" data-panel="route" hidden>
+          <div class="grid-route">
+            <label>From building
+              <select name="start" id="route-start" required>
+                {% for b in stats.buildings %}<option value="{{ b }}" {% if b == 'EB2' %}selected{% endif %}>{{ b }}</option>{% endfor %}
+              </select>
+            </label>
+            <button type="button" class="btn-ghost swap-btn" id="swap-route" title="Swap start and destination">⇄</button>
+            <label>To building
+              <select name="goal" id="route-goal" required>
+                {% for b in stats.buildings %}<option value="{{ b }}" {% if b == 'IM' %}selected{% endif %}>{{ b }}</option>{% endfor %}
+              </select>
+            </label>
+            <button type="submit" class="btn-primary">Find shortest walk</button>
+          </div>
+          <p class="tool-hint">Tip: You can also click any two nodes on the Campus Map below to compute the A* path.</p>
+          <div id="route-output" class="route-output" hidden></div>
+        </form>
+
+        <!-- CSP Allocate -->
+        <div class="tool-panel" id="panel-allocate" data-panel="allocate" hidden>
+          <div class="alloc-toolbar">
+            <p class="tool-hint">
+              Add concurrent or sequential sessions — the CSP solver uses Backtracking, MRV, Degree Heuristic &amp; Forward Checking.
+            </p>
+            <div class="preset-btns">
+              <button type="button" class="btn-ghost btn-sm" id="preset-demo">Load 2-session demo</button>
+              <button type="button" class="btn-ghost btn-sm" id="preset-tb">Load 80-seat TB stress test</button>
+            </div>
+          </div>
+
+          <div id="session-list" class="session-list"></div>
+
+          <div class="row-actions">
+            <button type="button" class="btn-ghost" id="add-session">+ Add session</button>
+            <button type="button" class="btn-primary" id="run-allocate">Run CSP allocation</button>
+          </div>
+          <div id="allocate-output" class="allocate-output" hidden></div>
+        </div>
+
+        <!-- Timetable Explorer -->
+        <div class="tool-panel" id="panel-timetable" data-panel="timetable" hidden>
+          <form class="grid-4" id="timetable-filter-form">
+            <label>Day
+              <select name="day">
+                <option value="">All days (Mon–Fri)</option>
+                <option>Monday</option>
+                <option>Tuesday</option>
+                <option>Wednesday</option>
+                <option>Thursday</option>
+                <option>Friday</option>
+              </select>
+            </label>
+            <label>Building
+              <select name="building">
+                <option value="">All buildings</option>
+                {% for b in stats.buildings %}<option value="{{ b }}">{{ b }}</option>{% endfor %}
+                <option value="UNMAPPED">LRC / Unmapped</option>
+              </select>
+            </label>
+            <label>Semester / Batch
+              <select name="semester">
+                <option value="">All semesters</option>
+                {% for sem in stats.semesters %}<option value="{{ sem }}">{{ sem }}</option>{% endfor %}
+              </select>
+            </label>
+            <label>Search room or subject
+              <input type="text" name="q" placeholder="e.g. EB2-104 or Python" />
+            </label>
+          </form>
+          <div class="panel-footer">
+            <span class="tool-hint" id="timetable-count">Browse all 856 scheduled timetable slots.</span>
+            <button type="button" class="btn-primary" id="load-timetable">Search timetable</button>
+          </div>
+          <div id="timetable-results" class="timetable-results"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Campus Map -->
+    <section class="campus" id="campus">
+      <header class="section-head">
+        <h2>Interactive Campus Map</h2>
+        <p>Weighted undirected graph for A* search — click any building node to route between complexes.</p>
+      </header>
+
+      <div class="map-wrap">
+        <div class="map-legend">
+          <span><strong>EB1</strong> Engineering Block 1</span>
+          <span><strong>EB2</strong> Engineering Block 2 (+AIC)</span>
+          <span><strong>TB</strong> Technology Block (+BYOD)</span>
+          <span><strong>IM</strong> Management Block</span>
+        </div>
+
+        <svg class="campus-svg" viewBox="0 0 640 330" role="img" aria-label="Interactive campus building graph">
+          <defs>
+            <linearGradient id="nodeFill" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#196960"/>
+              <stop offset="100%" stop-color="#0d3b37"/>
+            </linearGradient>
+            <linearGradient id="nodeActive" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#e89438"/>
+              <stop offset="100%" stop-color="#b85d10"/>
+            </linearGradient>
+          </defs>
+
+          <!-- Edges -->
+          <g class="edges" stroke="#8ab0aa" stroke-width="3" fill="none">
+            <line x1="170" y1="185" x2="320" y2="105" data-edge="EB2-EB1" />
+            <line x1="320" y1="105" x2="480" y2="105" data-edge="EB1-TB" />
+            <line x1="320" y1="105" x2="400" y2="255" data-edge="EB1-IM" />
+            <line x1="170" y1="185" x2="400" y2="255" data-edge="EB2-IM" />
+          </g>
+
+          <!-- Edge weights -->
+          <g class="edge-labels" fill="#2c4e49" font-size="13" font-weight="700" font-family="Figtree, sans-serif">
+            <rect x="220" y="128" width="40" height="22" rx="6" fill="#edf6f3" />
+            <text x="240" y="144" text-anchor="middle">5 m</text>
+
+            <rect x="380" y="76" width="44" height="22" rx="6" fill="#edf6f3" />
+            <text x="402" y="92" text-anchor="middle">10 m</text>
+
+            <rect x="348" y="172" width="46" height="22" rx="6" fill="#edf6f3" />
+            <text x="371" y="188" text-anchor="middle">40 m</text>
+
+            <rect x="255" y="218" width="46" height="22" rx="6" fill="#edf6f3" />
+            <text x="278" y="234" text-anchor="middle">50 m</text>
+          </g>
+
+          <!-- Building Nodes -->
+          <g class="nodes">
+            <g class="map-node" transform="translate(320,105)" data-node="EB1" tabindex="0" role="button" aria-label="Select EB1 building">
+              <circle r="31" fill="url(#nodeFill)" />
+              <text y="-2" text-anchor="middle" fill="#f7fffc" font-size="15" font-weight="700" font-family="Bricolage Grotesque, sans-serif">EB1</text>
+              <text y="14" text-anchor="middle" fill="#b7e2dc" font-size="10" font-family="Figtree, sans-serif">Engg 1</text>
+            </g>
+            <g class="map-node" transform="translate(170,185)" data-node="EB2" tabindex="0" role="button" aria-label="Select EB2 building">
+              <circle r="31" fill="url(#nodeFill)" />
+              <text y="-2" text-anchor="middle" fill="#f7fffc" font-size="15" font-weight="700" font-family="Bricolage Grotesque, sans-serif">EB2</text>
+              <text y="14" text-anchor="middle" fill="#b7e2dc" font-size="10" font-family="Figtree, sans-serif">Engg 2</text>
+            </g>
+            <g class="map-node" transform="translate(480,105)" data-node="TB" tabindex="0" role="button" aria-label="Select TB building">
+              <circle r="31" fill="url(#nodeFill)" />
+              <text y="-2" text-anchor="middle" fill="#f7fffc" font-size="15" font-weight="700" font-family="Bricolage Grotesque, sans-serif">TB</text>
+              <text y="14" text-anchor="middle" fill="#b7e2dc" font-size="10" font-family="Figtree, sans-serif">Tech Block</text>
+            </g>
+            <g class="map-node" transform="translate(400,255)" data-node="IM" tabindex="0" role="button" aria-label="Select IM building">
+              <circle r="31" fill="url(#nodeFill)" />
+              <text y="-2" text-anchor="middle" fill="#f7fffc" font-size="15" font-weight="700" font-family="Bricolage Grotesque, sans-serif">IM</text>
+              <text y="14" text-anchor="middle" fill="#b7e2dc" font-size="10" font-family="Figtree, sans-serif">Mgmt</text>
+            </g>
+          </g>
+        </svg>
+
+        <div id="route-highlight" class="route-highlight">
+          Click any two buildings on the map (or use the A* Route tab) to visualize the shortest walking path.
+        </div>
+      </div>
+    </section>
+
+    <!-- Room Inventory -->
+    <section class="campus" id="inventory">
+      <div class="room-browse">
+        <div class="browse-head">
+          <div>
+            <h2>Room Inventory &amp; Weekly Schedules</h2>
+            <p class="section-sub">Click any room to inspect its full Monday–Friday schedule and venue details.</p>
+          </div>
+          <span class="inventory-count" id="inventory-count">Loading rooms…</span>
+        </div>
+
+        <div class="inventory-filters">
+          <input type="search" id="room-search" placeholder="Filter by room code, building, or equipment…" />
+          <div class="filter-pills" id="building-filter-pills">
+            <button type="button" class="filter-pill is-active" data-building="">All blocks</button>
+            {% for b in stats.buildings %}
+            <button type="button" class="filter-pill" data-building="{{ b }}">{{ b }}</button>
+            {% endfor %}
+            <button type="button" class="filter-pill" data-building="UNMAPPED">LRC</button>
+          </div>
+          <select id="room-type-filter" aria-label="Filter by room type">
+            <option value="">All room types</option>
+            {% for rt in stats.room_types %}<option value="{{ rt }}">{{ rt }}</option>{% endfor %}
+          </select>
+        </div>
+
+        <div id="room-grid" class="room-grid"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Room Schedule Modal -->
+  <div class="modal-backdrop" id="schedule-modal" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-room-title">
+      <div class="modal-head">
+        <div>
+          <h3 id="modal-room-title">Room Schedule</h3>
+          <p id="modal-room-meta"></p>
+        </div>
+        <button type="button" class="modal-close" id="modal-close" aria-label="Close schedule modal">✕</button>
+      </div>
+      <div id="modal-room-tags" class="room-tags modal-tags"></div>
+      <div id="modal-schedule-body" class="modal-schedule-body"></div>
+    </div>
+  </div>
+
+  <footer class="footer">
+    <p>AI Powered Intelligent Room Availability &amp; Finder System — NLP · Recommender · A* Search · CSP Solver</p>
+  </footer>
+
+  <script src="{{ url_for('static', filename='js/app.js') }}"></script>
+</body>
+</html>
