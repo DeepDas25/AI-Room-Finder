@@ -184,15 +184,24 @@ def _check_unrecognized_building(text: str) -> Optional[str]:
             return bldg_name
 
     # 3. Preposition + candidate building token: e.g. "in LRC", "in Admin", "at Library"
-    prep_match = re.search(
-        r"\b(?:in|at|near|around|close\s+to|next\s+to)\s+(?:the\s+)?([a-z0-9_-]+)\b",
+    for prep_match in re.finditer(
+        r"\b(?:in|at|near|around|close\s+to|next\s+to)\s+(?:the\s+)?([a-z0-9_:-]+)\b",
         clean,
-    )
-    if prep_match:
+    ):
         token = prep_match.group(1)
-        if token not in _BUILDING_STOPWORDS and not token.isdigit():
-            if not any(pat.search(token) for _, pat in _BUILDING_PATTERNS):
-                return token.upper() if len(token) <= 4 else token.title()
+        if token in _BUILDING_STOPWORDS or token.isdigit():
+            continue
+        # Skip time tokens (e.g. "3pm", "9am", "10:30am", "14:00", "noon", "midnight")
+        if token in {"noon", "midnight"} or re.fullmatch(r"\d{1,2}(?::\d{2})?(?:am|pm)?", token):
+            continue
+        # Skip date fragments and ordinals (e.g. "2026-12-01", "12-01", "12th")
+        if re.fullmatch(r"\d{1,4}(?:[-/]\d{1,2}){1,2}", token) or re.fullmatch(r"\d{1,2}(?:st|nd|rd|th)", token):
+            continue
+        # Skip deictic location pronouns (e.g. "near me", "around us")
+        if token in {"me", "us"}:
+            continue
+        if not any(pat.search(token) for _, pat in _BUILDING_PATTERNS):
+            return token.upper() if len(token) <= 4 else token.title()
 
     return None
 
@@ -697,10 +706,13 @@ def process_natural_language_request(
             error_message=str(exc),
         )
 
+    # Collect data-coverage and availability-uncertainty warnings for the caller
+    nlp_warnings: List[str] = []
     try:
         recommendations = recommend_rooms(
             query=query,
             include_unmapped_buildings=include_unmapped_buildings,
+            warnings_out=nlp_warnings,
         )
     except Exception as exc:
         return NLPResponse(
@@ -710,12 +722,9 @@ def process_natural_language_request(
             error_message=f"Recommender error: {exc}",
         )
 
-    # Collect data-coverage warnings for the caller
-    nlp_warnings: List[str] = []
-
     # 1. Date outside timetable coverage period
     cov_warning = check_date_coverage(date_str)
-    if cov_warning:
+    if cov_warning and cov_warning not in nlp_warnings:
         nlp_warnings.append(cov_warning)
 
     # 2. LRC computer labs silently excluded when include_unmapped_buildings=False
@@ -728,6 +737,12 @@ def process_natural_language_request(
                 f"excluded from results: {', '.join(lrc_labs)}. "
                 "Re-query with include_unmapped_buildings=True to include them."
             )
+
+    # 3. Propagate deduplicated availability uncertainty warnings from recommendations
+    for rec in recommendations:
+        for w in getattr(rec, "warnings", ()):
+            if w and w not in nlp_warnings:
+                nlp_warnings.append(w)
 
     return NLPResponse(
         status="SUCCESS",

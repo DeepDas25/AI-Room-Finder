@@ -531,6 +531,94 @@ class TestNLPAssistant(unittest.TestCase):
             self.assertIn("unrecognized building", res.clarification_prompt.lower())
             self.assertEqual(res.options, ["EB1", "EB2", "IM", "TB"])
 
+    # -----------------------------------------------------------------------
+    # Phase 2E.3 Regression Tests (Unknown-Building False Positives)
+    # -----------------------------------------------------------------------
+
+    @patch("src.nlp_assistant.recommend_rooms", return_value=[])
+    def test_unspaced_time_expressions_not_treated_as_building(self, mock_rec):
+        """Phase 2E.3: unspaced time expressions like 3pm, 9am, 10:30am must not trigger unknown building."""
+        cases = [
+            ("Find a room at 3pm", "15:00", "16:00"),
+            ("Find a room at 9am", "09:00", "10:00"),
+            ("Find a room at 10:30am", "10:30", "11:30"),
+        ]
+        for query, exp_start, exp_end in cases:
+            res = process_natural_language_request(query, reference_now=self.ref_now)
+            self.assertEqual(
+                res.status, "SUCCESS",
+                msg=f"Expected SUCCESS for '{query}', got {res.status} ({res.clarification_prompt or res.error_message})",
+            )
+            self.assertEqual(res.query.start_time, exp_start)
+            self.assertEqual(res.query.end_time, exp_end)
+            self.assertIsNone(res.query.filter_building)
+
+    @patch("src.nlp_assistant.recommend_rooms", return_value=[])
+    def test_natural_time_words_not_treated_as_building(self, mock_rec):
+        """Phase 2E.3: 'noon' and 'midnight' after 'at' must not trigger unknown building."""
+        for query in ["Find a room at noon", "Find a room at midnight"]:
+            res = process_natural_language_request(query, reference_now=self.ref_now)
+            self.assertNotEqual(
+                res.status, "NEEDS_CLARIFICATION",
+                msg=f"Unexpected clarification for '{query}': {res.clarification_prompt}",
+            )
+            self.assertEqual(res.status, "SUCCESS")
+
+    @patch("src.nlp_assistant.recommend_rooms", return_value=[])
+    def test_deictic_location_near_me_not_treated_as_building(self, mock_rec):
+        """Phase 2E.3: 'near me' and 'near me now' must not trigger unknown building."""
+        for query in ["Find a room near me", "room near me now"]:
+            res = process_natural_language_request(query, reference_now=self.ref_now)
+            self.assertEqual(
+                res.status, "SUCCESS",
+                msg=f"Expected SUCCESS for '{query}', got {res.status} ({res.clarification_prompt or res.error_message})",
+            )
+            self.assertIsNone(res.query.filter_building)
+            self.assertIsNone(res.query.preferred_building)
+
+    @patch("src.nlp_assistant.recommend_rooms", return_value=[])
+    def test_date_and_unspaced_time_combinations(self, mock_rec):
+        """Phase 2E.3: date + 'at 10am' / 'at 9am' must not trigger unknown building."""
+        res1 = process_natural_language_request(
+            "Find a room on 2026-12-01 at 10am", reference_now=self.ref_now
+        )
+        self.assertEqual(res1.status, "SUCCESS", msg=res1.clarification_prompt or res1.error_message)
+        self.assertEqual(res1.query.date, "2026-12-01")
+        self.assertEqual(res1.query.start_time, "10:00")
+
+        res2 = process_natural_language_request(
+            "Find a room on friday at 9am", reference_now=self.ref_now
+        )
+        self.assertEqual(res2.status, "SUCCESS", msg=res2.clarification_prompt or res2.error_message)
+        self.assertEqual(res2.query.date, "2026-11-20")
+        self.assertEqual(res2.query.start_time, "09:00")
+
+    def test_genuine_unknown_buildings_still_flagged(self):
+        """Phase 2E.3: genuine unknown buildings must still return NEEDS_CLARIFICATION."""
+        for query in [
+            "Find a room in management building",
+            "Find a room in science block",
+            "Find a room in LRC",
+            "Find a room in Admin",
+            "Find a room at 3pm in Admin",
+        ]:
+            res = process_natural_language_request(query, reference_now=self.ref_now)
+            self.assertEqual(
+                res.status, "NEEDS_CLARIFICATION",
+                msg=f"Expected NEEDS_CLARIFICATION for '{query}', got {res.status}",
+            )
+            self.assertIn("unrecognized building", res.clarification_prompt.lower())
+
+    @patch("src.nlp_assistant.recommend_rooms", return_value=[])
+    def test_valid_building_query_still_succeeds(self, mock_rec):
+        """Phase 2E.3: valid building queries like 'in EB2' continue to succeed."""
+        res = process_natural_language_request(
+            "Find a room in EB2 at 3pm", reference_now=self.ref_now
+        )
+        self.assertEqual(res.status, "SUCCESS", msg=res.clarification_prompt or res.error_message)
+        self.assertEqual(res.query.filter_building, "EB2")
+        self.assertEqual(res.query.start_time, "15:00")
+
 
 
 if __name__ == "__main__":

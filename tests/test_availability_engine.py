@@ -129,6 +129,82 @@ class TestAvailabilityEngine(unittest.TestCase):
             conn_fresh.close()
             conn_prod.close()
 
+    def test_tb109_tuesday_10am_blocked_after_whitespace_fix(self):
+        """Phase 2F.2 regression test: entry 755 (TB-109, Tue 10:00-10:50) blocks TB-109."""
+        import sqlite3
+        from src.database import DEFAULT_DB_PATH
+
+        conn = sqlite3.connect(f"file:{DEFAULT_DB_PATH}?mode=ro", uri=True)
+        row = conn.execute(
+            "SELECT room_number, day, start_time, end_time FROM timetable_entries WHERE entry_id = 755"
+        ).fetchone()
+        conn.close()
+        self.assertEqual(row, ("TB-109", "Tuesday", "10:00", "10:50"))
+
+        blocked_rooms = {r["room_number"] for r in find_available_rooms("2026-11-24", "10:00", "10:50")}
+        self.assertNotIn(
+            "TB-109", blocked_rooms,
+            "TB-109 must be unavailable on Tuesday 2026-11-24 10:00-10:50 due to entry 755.",
+        )
+
+        free_rooms = {r["room_number"] for r in find_available_rooms("2026-11-24", "11:00", "11:50")}
+        self.assertIn(
+            "TB-109", free_rooms,
+            "TB-109 must remain available on Tuesday 2026-11-24 11:00-11:50 (no scheduled class).",
+        )
+
+    def test_resolved_eb1_eb2_entries_block_canonical_rooms(self):
+        """Phase 2F.3 regression test: resolved EB1/EB2 entries block their canonical rooms."""
+        blocked_cases = [
+            ("EB1-103", "2026-11-24", "15:00", "15:50"),  # Tue 15:00 (entry 764, was EB1-1)
+            ("EB1-102", "2026-11-26", "12:00", "12:50"),  # Thu 12:00 (entry 724, was EB1-1)
+            ("EB1-002", "2026-11-23", "16:00", "16:50"),  # Mon 16:00 (entries 628/809, was EB1-2)
+            ("EB2-105", "2026-11-23", "12:00", "12:50"),  # Mon 12:00 (entry 748, was EB2-2)
+            ("EB2-206", "2026-11-26", "10:00", "10:50"),  # Thu 10:00 (entry 660, was EB2-2)
+            ("EB2-004", "2026-11-23", "12:00", "12:50"),  # Mon 12:00 (entries 622/690/749, was EB2-4)
+        ]
+        for room_code, date_str, start_t, end_t in blocked_cases:
+            avail = {r["room_number"] for r in find_available_rooms(date_str, start_t, end_t)}
+            self.assertNotIn(
+                room_code, avail,
+                f"{room_code} must be unavailable on {date_str} {start_t}-{end_t} after Phase 2F.3 resolution.",
+            )
+
+        # Verify non-conflicting slot remains available
+        mon_11am_avail = {r["room_number"] for r in find_available_rooms("2026-11-23", "11:00", "11:50")}
+        self.assertIn(
+            "EB1-002", mon_11am_avail,
+            "EB1-002 must remain available on Monday 2026-11-23 11:00-11:50 (no scheduled class).",
+        )
+
+    def test_unresolved_entries_disclose_uncertainty_warning(self):
+        """Phase 2F.5: slots overlapping unresolved entries include an accurate warning."""
+        # Monday 15:00-15:50 overlaps TB-102/108
+        rooms_mon_3pm = find_available_rooms("2026-08-10", "15:00", "15:50")
+        self.assertGreater(len(rooms_mon_3pm), 0)
+        warning = rooms_mon_3pm[0].get("warning")
+        self.assertIsNotNone(warning, "Expected warning when TB-102/108 overlaps the slot.")
+        self.assertIn("TB-102/108", warning)
+        self.assertIn("unknown or combined room assignments", warning.lower())
+        self.assertIn("manual confirmation", warning.lower())
+        self.assertIn("not all listed rooms are affected", warning.lower())
+        # Combined-room entries must not automatically block TB-102 or TB-112
+        mon_3pm_nums = {r["room_number"] for r in rooms_mon_3pm}
+        self.assertIn("TB-102", mon_3pm_nums)
+
+        # Thursday 15:00-15:50 overlaps Unassigned
+        rooms_thu_3pm = find_available_rooms("2026-08-13", "15:00", "15:50")
+        self.assertGreater(len(rooms_thu_3pm), 0)
+        self.assertIn("Unassigned", rooms_thu_3pm[0].get("warning", ""))
+
+    def test_no_unresolved_warning_when_slot_has_no_unresolved_entries(self):
+        """Phase 2F.5: slots without overlapping unresolved entries omit the warning."""
+        # Monday 11:00-11:50 has no TB-102/108, TB-102/112, or Unassigned entries
+        rooms_mon_11am = find_available_rooms("2026-08-10", "11:00", "11:50")
+        self.assertGreater(len(rooms_mon_11am), 0)
+        for room in rooms_mon_11am:
+            self.assertNotIn("warning", room)
+
 
 if __name__ == "__main__":
     unittest.main()

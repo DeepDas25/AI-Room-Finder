@@ -500,6 +500,33 @@ class TestCSPSolver(unittest.TestCase):
         self.assertEqual(s.start_time, "09:00")
         self.assertEqual(s.end_time, "09:50")
 
+    @mock_availability
+    def test_infeasible_bottleneck_with_filler_sessions_detected_early(self):
+        """Phase 2F.6: Infeasible clique bottleneck within large batch with fillers
+        is detected early by pre-check with 0 backtracks, preventing search explosion.
+        """
+        # 12 constrained sessions on Monday 09:00:
+        # S0, S1, S2 (3 sessions) require Seminar Room at 09:00-09:50.
+        # But only 2 Seminar Rooms exist (IET Amphitheatre, IM Amphitheatre).
+        s_constrained = [
+            SessionRequest("C0", "2026-08-10", "09:00", "09:50", 50, "Seminar Room"),
+            SessionRequest("C1", "2026-08-10", "09:00", "09:50", 50, "Seminar Room"),
+            SessionRequest("C2", "2026-08-10", "09:00", "09:50", 50, "Seminar Room"),
+        ] + [
+            SessionRequest(f"C_{i}", "2026-08-10", f"{10+i}:00", f"{10+i}:50", 50, "Seminar Room")
+            for i in range(9)
+        ]
+        # 20 filler sessions on Tuesday
+        fillers = [
+            SessionRequest(f"Filler_{i}", "2026-08-11", f"{8+i//2:02d}:00" if i % 2 == 0 else f"{8+i//2:02d}:30",
+                           f"{8+i//2:02d}:30" if i % 2 == 0 else f"{9+i//2:02d}:00", 30, "Classroom")
+            for i in range(20)
+        ]
+        result = self.solver.solve(s_constrained + fillers)
+        self.assertEqual(result.status, "INFEASIBLE")
+        self.assertEqual(result.metrics["backtracks"], 0)
+        self.assertIn("feasibility pre-check", result.reason.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

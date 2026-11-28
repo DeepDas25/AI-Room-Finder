@@ -53,6 +53,48 @@ def _weekday_name(dt: datetime.date) -> str:
     """Return weekday name matching the values stored in the CSV (e.g., 'Monday')."""
     return dt.strftime("%A")
 
+
+def _get_unresolved_slot_warning(
+    cur: sqlite3.Cursor,
+    request_date: datetime.date,
+    weekday: str,
+    norm_start: str,
+    norm_end: str,
+) -> Optional[str]:
+    """Return a disclosure warning if unresolved timetable entries overlap the slot."""
+    placeholders_sql = ", ".join("?" for _ in _EXCLUDED_PLACEHOLDER_ROOMS)
+    query = f"""
+        SELECT DISTINCT room_number
+        FROM timetable_entries
+        WHERE room_number IN ({placeholders_sql})
+          AND (effective_start_date IS NULL OR effective_start_date <= ?)
+          AND (effective_end_date IS NULL OR effective_end_date >= ?)
+          AND day = ?
+          AND NOT (
+              end_time <= ?
+              OR start_time >= ?
+          )
+        ORDER BY room_number;
+    """
+    params: List[Any] = list(_EXCLUDED_PLACEHOLDER_ROOMS) + [
+        request_date.isoformat(),
+        request_date.isoformat(),
+        weekday,
+        norm_start,
+        norm_end,
+    ]
+    cur.execute(query, params)
+    unresolved_codes = [row[0] for row in cur.fetchall()]
+    if not unresolved_codes:
+        return None
+
+    codes_list = ", ".join(unresolved_codes)
+    return (
+        f"Note: Some timetable entries during this slot have unknown or combined room "
+        f"assignments ({codes_list}). Not all listed rooms are affected, but a room shown "
+        f"as available may require manual confirmation."
+    )
+
 # ---------------------------------------------------------------------------
 # Core function
 # ---------------------------------------------------------------------------
@@ -165,6 +207,13 @@ def find_available_rooms(
         conflict = cur.fetchone()
         if not conflict:
             available_rooms.append(room)
+
+    warning_msg = _get_unresolved_slot_warning(
+        cur, request_date, weekday, norm_start, norm_end
+    )
+    if warning_msg and available_rooms:
+        for room in available_rooms:
+            room["warning"] = warning_msg
 
     conn.close()
     available_rooms.sort(key=lambda r: r["room_number"])

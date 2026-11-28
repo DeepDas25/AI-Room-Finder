@@ -154,6 +154,7 @@ class RecommendedRoom:
     equipment: str
     walking_distance: Optional[float]
     walking_route: Optional[List[str]]
+    warnings: List[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -256,6 +257,7 @@ def recommend_rooms(
     query: RecommendationQuery,
     include_unmapped_buildings: bool = False,
     db_path: pathlib.Path = DB_PATH,
+    warnings_out: Optional[List[str]] = None,
 ) -> List[RecommendedRoom]:
     """Find and rank available rooms for a given recommendation query.
 
@@ -315,6 +317,15 @@ def recommend_rooms(
         min_capacity=0,  # capacity pre-filter done below after metadata enrichment
         db_path=db_path,
     )
+    slot_warnings: List[str] = []
+    for r in available:
+        w = r.get("warning")
+        if w and w not in slot_warnings:
+            slot_warnings.append(w)
+    if warnings_out is not None:
+        for w in slot_warnings:
+            if w and w not in warnings_out:
+                warnings_out.append(w)
     raw_available_numbers: Set[str] = {r["room_number"] for r in available}
 
     # Step B2: Cross-alias conflict detection
@@ -389,6 +400,7 @@ def recommend_rooms(
                 equipment=room_meta["equipment_raw"],
                 walking_distance=dist,
                 walking_route=route,
+                warnings=list(slot_warnings),
             ))
         else:
             # Unmapped room: never invent distance or route
@@ -401,6 +413,7 @@ def recommend_rooms(
                 equipment=room_meta["equipment_raw"],
                 walking_distance=None,
                 walking_route=None,
+                warnings=list(slot_warnings),
             ))
 
     # Step G: Deterministic ranking
