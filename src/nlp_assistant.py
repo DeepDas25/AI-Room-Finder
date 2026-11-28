@@ -57,6 +57,18 @@ _BUILDING_PATTERNS = [
     ("IM", re.compile(r"\b(?:im|management\s+block|institute\s+of\s+management|im\s+amphi(?:theatre)?)\b", re.IGNORECASE)),
 ]
 
+_BUILDING_STOPWORDS = {
+    "this", "here", "my", "the", "a", "an", "room", "rooms", "classroom", "classrooms",
+    "lab", "labs", "seminar", "morning", "afternoon", "evening", "night", "today",
+    "tomorrow", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
+    "sunday", "mon", "tue", "wed", "thu", "fri", "sat", "sun", "january", "february",
+    "march", "april", "may", "june", "july", "august", "september", "october",
+    "november", "december", "hours", "hour", "hrs", "hr", "mins", "minutes", "min",
+    "advance", "total", "seats", "students", "people", "capacity", "am", "pm", "now",
+    "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+    "there", "any", "some", "our", "all", "campus",
+}
+
 _NEARBY_TRIGGER_PATTERN = re.compile(
     r"\b(?:near|around|close\s+to|nearby|next\s+to|adjacent\s+to)\b",
     re.IGNORECASE,
@@ -144,6 +156,48 @@ def _extract_buildings(text: str) -> Tuple[Optional[str], Optional[str]]:
     return filter_bldg, pref_bldg
 
 
+def _check_unrecognized_building(text: str) -> Optional[str]:
+    """Detect explicitly mentioned building/venue that is not a recognized campus node.
+
+    Returns the unrecognized building name if detected, or None.
+    """
+    clean = text.lower()
+    for _, pat in _BUILDING_PATTERNS:
+        if pat.search(clean):
+            return None
+
+    # 1. Explicit unmapped campus venues like LRC / Library
+    lrc_match = re.search(r"\b(lrc|learning\s+resource\s+cent(?:re|er)|library)\b", clean)
+    if lrc_match:
+        token = lrc_match.group(1)
+        return "LRC" if token == "lrc" else token.title()
+
+    # 2. Named building or block: e.g. "management building", "science block", "admin building"
+    named_bldg = re.search(
+        r"\b(?!(?:this|current|my)\s+)([a-z0-9_-]+(?:\s+[a-z0-9_-]+)?\s+(?:building|block|complex))\b",
+        clean,
+    )
+    if named_bldg:
+        bldg_name = named_bldg.group(1).strip()
+        bldg_name = re.sub(r"^(?:in|at|near|around|close\s+to|next\s+to)\s+(?:the\s+)?", "", bldg_name)
+        if not any(pat.search(bldg_name) for _, pat in _BUILDING_PATTERNS):
+            return bldg_name
+
+    # 3. Preposition + candidate building token: e.g. "in LRC", "in Admin", "at Library"
+    prep_match = re.search(
+        r"\b(?:in|at|near|around|close\s+to|next\s+to)\s+(?:the\s+)?([a-z0-9_-]+)\b",
+        clean,
+    )
+    if prep_match:
+        token = prep_match.group(1)
+        if token not in _BUILDING_STOPWORDS and not token.isdigit():
+            if not any(pat.search(token) for _, pat in _BUILDING_PATTERNS):
+                return token.upper() if len(token) <= 4 else token.title()
+
+    return None
+
+
+
 def _extract_capacity(text: str) -> int:
     """Extract minimum capacity required. Default is 0."""
     pat_for = re.search(
@@ -182,6 +236,22 @@ def _extract_equipment(text: str) -> Tuple[str, ...]:
     return tuple(found)
 
 
+def _validate_weekday_consistency(text: str, valid_date: datetime.date) -> None:
+    """Validate that any weekday explicitly mentioned in text matches the calendar date."""
+    clean_text = text.lower()
+    weekdays_re = "|".join(_WEEKDAYS.keys())
+    m = re.search(r"\b(" + weekdays_re + r")\b", clean_text)
+    if m:
+        mentioned_day = m.group(1)
+        expected_weekday = _WEEKDAYS[mentioned_day]
+        actual_weekday = valid_date.weekday()
+        if actual_weekday != expected_weekday:
+            raise ValueError(
+                f"Weekday '{mentioned_day.capitalize()}' does not match date "
+                f"'{valid_date.strftime('%Y-%m-%d')}' ({valid_date.strftime('%A')})."
+            )
+
+
 def _extract_date(text: str, ref_now: datetime.datetime) -> Tuple[str, str]:
     """Extract target date string (YYYY-MM-DD) and clean reference.
 
@@ -189,7 +259,62 @@ def _extract_date(text: str, ref_now: datetime.datetime) -> Tuple[str, str]:
         ValueError: If an explicit date in query is invalid or impossible.
     """
     clean_text = text.lower()
+    month_names_re = "|".join(_MONTHS.keys())
 
+    # 1. Check explicit calendar dates first (ISO, DMY, Month-name formats)
+    iso_pat = re.search(r"\b(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b", text)
+    if iso_pat:
+        y, m, d = int(iso_pat.group(1)), int(iso_pat.group(2)), int(iso_pat.group(3))
+        try:
+            valid_date = datetime.date(y, m, d)
+        except ValueError as exc:
+            raise ValueError(f"Invalid date '{iso_pat.group(0)}': {exc}")
+        _validate_weekday_consistency(clean_text, valid_date)
+        return valid_date.strftime("%Y-%m-%d"), iso_pat.group(0)
+
+    dmy_pat = re.search(r"\b(\d{1,2})[-/](\d{1,2})[-/](\d{4})\b", text)
+    if dmy_pat:
+        d, m, y = int(dmy_pat.group(1)), int(dmy_pat.group(2)), int(dmy_pat.group(3))
+        try:
+            valid_date = datetime.date(y, m, d)
+        except ValueError as exc:
+            raise ValueError(f"Invalid date '{dmy_pat.group(0)}': {exc}")
+        _validate_weekday_consistency(clean_text, valid_date)
+        return valid_date.strftime("%Y-%m-%d"), dmy_pat.group(0)
+
+    month_name_pat = re.search(
+        r"\b(?:on\s+)?(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?("
+        + month_names_re
+        + r")(?:\s*,?\s*(\d{4}))?\b",
+        clean_text,
+    )
+    if month_name_pat:
+        d = int(month_name_pat.group(1))
+        m = _MONTHS[month_name_pat.group(2)]
+        y = int(month_name_pat.group(3)) if month_name_pat.group(3) else ref_now.year
+        try:
+            valid_date = datetime.date(y, m, d)
+        except ValueError as exc:
+            raise ValueError(f"Invalid date '{month_name_pat.group(0)}': {exc}")
+        _validate_weekday_consistency(clean_text, valid_date)
+        return valid_date.strftime("%Y-%m-%d"), month_name_pat.group(0)
+
+    month_first_pat = re.search(
+        r"\b(" + month_names_re + r")\s+(\d{1,2})(?:st|nd|rd|th)?(?:\s*,?\s*(\d{4}))?\b",
+        clean_text,
+    )
+    if month_first_pat:
+        m = _MONTHS[month_first_pat.group(1)]
+        d = int(month_first_pat.group(2))
+        y = int(month_first_pat.group(3)) if month_first_pat.group(3) else ref_now.year
+        try:
+            valid_date = datetime.date(y, m, d)
+        except ValueError as exc:
+            raise ValueError(f"Invalid date '{month_first_pat.group(0)}': {exc}")
+        _validate_weekday_consistency(clean_text, valid_date)
+        return valid_date.strftime("%Y-%m-%d"), month_first_pat.group(0)
+
+    # 2. Check relative date keywords (tomorrow, today, pure weekday)
     if re.search(r"\btomorrow\b", clean_text):
         target = ref_now.date() + datetime.timedelta(days=1)
         return target.strftime("%Y-%m-%d"), "tomorrow"
@@ -217,54 +342,7 @@ def _extract_date(text: str, ref_now: datetime.datetime) -> Tuple[str, str]:
         target = ref_now.date() + datetime.timedelta(days=days_ahead)
         return target.strftime("%Y-%m-%d"), weekday_pat.group(0)
 
-    iso_pat = re.search(r"\b(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b", text)
-    if iso_pat:
-        y, m, d = int(iso_pat.group(1)), int(iso_pat.group(2)), int(iso_pat.group(3))
-        try:
-            valid_date = datetime.date(y, m, d)
-        except ValueError as exc:
-            raise ValueError(f"Invalid date '{iso_pat.group(0)}': {exc}")
-        return valid_date.strftime("%Y-%m-%d"), iso_pat.group(0)
-
-    dmy_pat = re.search(r"\b(\d{1,2})[-/](\d{1,2})[-/](\d{4})\b", text)
-    if dmy_pat:
-        d, m, y = int(dmy_pat.group(1)), int(dmy_pat.group(2)), int(dmy_pat.group(3))
-        try:
-            valid_date = datetime.date(y, m, d)
-        except ValueError as exc:
-            raise ValueError(f"Invalid date '{dmy_pat.group(0)}': {exc}")
-        return valid_date.strftime("%Y-%m-%d"), dmy_pat.group(0)
-
-    month_name_pat = re.search(
-        r"\b(?:on\s+)?(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?([a-z]+)(?:\s*,?\s*(\d{4}))?\b",
-        clean_text,
-    )
-    if month_name_pat and month_name_pat.group(2) in _MONTHS:
-        d = int(month_name_pat.group(1))
-        m = _MONTHS[month_name_pat.group(2)]
-        y = int(month_name_pat.group(3)) if month_name_pat.group(3) else ref_now.year
-        try:
-            valid_date = datetime.date(y, m, d)
-        except ValueError as exc:
-            raise ValueError(f"Invalid date '{month_name_pat.group(0)}': {exc}")
-        return valid_date.strftime("%Y-%m-%d"), month_name_pat.group(0)
-
-    month_first_pat = re.search(
-        r"\b([a-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?(?:\s*,?\s*(\d{4}))?\b",
-        clean_text,
-    )
-    if month_first_pat and month_first_pat.group(1) in _MONTHS:
-        m = _MONTHS[month_first_pat.group(1)]
-        d = int(month_first_pat.group(2))
-        y = int(month_first_pat.group(3)) if month_first_pat.group(3) else ref_now.year
-        try:
-            valid_date = datetime.date(y, m, d)
-        except ValueError as exc:
-            raise ValueError(f"Invalid date '{month_first_pat.group(0)}': {exc}")
-        return valid_date.strftime("%Y-%m-%d"), month_first_pat.group(0)
-
-    # Reject unsupported or ambiguous date expressions rather than silently
-    # falling back to today's date.
+    # 3. Reject incomplete, ambiguous, or unsupported date expressions
     unsupported_rel = re.search(
         r"\b(?:yesterday|day\s+after\s+tomorrow|last\s+(?:week|month|year|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)|next\s+(?:week|month|year)|this\s+(?:week|month|weekend)|in\s+\d+\s+(?:days?|weeks?|months?))\b",
         clean_text,
@@ -285,8 +363,18 @@ def _extract_date(text: str, ref_now: datetime.datetime) -> Tuple[str, str]:
             "Please use YYYY-MM-DD, DD/MM/YYYY, or a month name (e.g. '15 December 2026')."
         )
 
+    incomplete_day = re.search(
+        r"\b(?:on\s+the\s+\d{1,2}(?:st|nd|rd|th)?|on\s+\d{1,2}(?:st|nd|rd|th)|the\s+\d{1,2}(?:st|nd|rd|th))\b"
+        r"(?!\s*(?:floor|sem|semester|year|block|level|grade|hours?|hrs?|minutes?|mins?))",
+        clean_text,
+    )
+    if incomplete_day:
+        raise ValueError(
+            f"Incomplete date '{incomplete_day.group(0)}': please include a month (e.g. '12 August')."
+        )
+
     month_only = re.search(
-        r"\b(?:on|in|for)\s+(" + "|".join(_MONTHS.keys()) + r")\b",
+        r"\b(?:on|in|for)\s+(" + month_names_re + r")\b",
         clean_text,
     )
     if month_only:
@@ -540,6 +628,15 @@ def process_natural_language_request(
             status="NEEDS_CLARIFICATION",
             clarification_prompt="Which building are you referring to?",
             options=sorted(list(VALID_CAMPUS_NODES)),
+        )
+
+    unrecognized_bldg = _check_unrecognized_building(user_input)
+    if unrecognized_bldg:
+        return NLPResponse(
+            status="NEEDS_CLARIFICATION",
+            clarification_prompt=f"Unrecognized building '{unrecognized_bldg}'. Which building are you referring to?",
+            options=sorted(list(VALID_CAMPUS_NODES)),
+            error_message=f"Unrecognized building '{unrecognized_bldg}'.",
         )
 
     # 1. Date extraction & validation (fail-fast, before time derivation)

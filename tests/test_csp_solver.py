@@ -35,7 +35,7 @@ if str(BASE_DIR) not in sys.path:
 from src.csp_solver import CSPSolver, SessionRequest
 
 
-def _mock_find_available_rooms(date_str, start_time_str, end_time_str, min_capacity=0):
+def _mock_find_available_rooms(date_str, start_time_str, end_time_str, min_capacity=0, db_path=None):
     """Fixture providing deterministic timetable availability for algorithmic unit tests."""
     slot = (start_time_str, end_time_str)
     if slot == ("09:00", "09:50"):

@@ -133,6 +133,7 @@ class CSPSolver:
             start_time_str=session.start_time,
             end_time_str=session.end_time,
             min_capacity=session.expected_students,
+            db_path=self.db_path,
         )
         free_room_numbers = {r["room_number"] for r in free_in_timetable}
 

@@ -313,6 +313,7 @@ def recommend_rooms(
         start_time_str=query.start_time,
         end_time_str=query.end_time,
         min_capacity=0,  # capacity pre-filter done below after metadata enrichment
+        db_path=db_path,
     )
     raw_available_numbers: Set[str] = {r["room_number"] for r in available}
 

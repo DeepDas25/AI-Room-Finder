@@ -20,7 +20,7 @@ Usage example::
 import datetime
 import pathlib
 import sqlite3
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 
 # ---------------------------------------------------------------------------
 # Configuration – paths to the database (project root is two levels up)
@@ -62,6 +62,7 @@ def find_available_rooms(
     start_time_str: str,
     end_time_str: str,
     min_capacity: int = 0,
+    db_path: Optional[pathlib.Path] = None,
 ) -> List[Dict[str, Any]]:
     """Return a list of rooms that are completely free for the given window.
 
@@ -74,12 +75,16 @@ def find_available_rooms(
     min_capacity: int, optional
         Minimum required capacity. Rooms with ``NULL`` capacity are treated as
         having unknown capacity and are included when ``min_capacity`` is ``0``.
+    db_path: pathlib.Path, optional
+        Path to the SQLite database file. Defaults to the project-standard
+        ``DB_PATH`` when omitted, preserving backward compatibility.
 
     Returns
     -------
     List[Dict]
         Each dict contains ``room_number``, ``building`` and ``capacity``.
     """
+    _db = db_path if db_path is not None else DB_PATH
     # -------------------------------------------------------------------
     # Validate and parse inputs
     # -------------------------------------------------------------------
@@ -102,7 +107,7 @@ def find_available_rooms(
     # -------------------------------------------------------------------
     # Connect to DB
     # -------------------------------------------------------------------
-    conn = sqlite3.connect(str(DB_PATH))
+    conn = sqlite3.connect(str(_db))
     conn.row_factory = sqlite3.Row
     cur = conn.cursor()
 

@@ -445,6 +445,93 @@ class TestNLPAssistant(unittest.TestCase):
                 msg=f"Unsupported date query '{q}' should return ERROR, got {res.status} (date={getattr(res.query, 'date', None)})",
             )
 
+    # -----------------------------------------------------------------------
+    # Phase 2E.1 Regression Tests
+    # -----------------------------------------------------------------------
+
+    @patch("src.nlp_assistant.recommend_rooms", return_value=[])
+    def test_number_before_date_phrasing(self, mock_rec):
+        """Phase 2E.1 Defect 1: earlier numbers (capacity, duration) must not mask dates."""
+        # 1. Capacity before date
+        res1 = process_natural_language_request(
+            "Find a room for 40 students on 12 august",
+            reference_now=self.ref_now,
+        )
+        self.assertEqual(res1.status, "SUCCESS", msg=res1.error_message)
+        self.assertEqual(res1.query.date, "2026-08-12")
+        self.assertEqual(res1.query.min_capacity, 40)
+
+        # 2. People before date
+        res2 = process_natural_language_request(
+            "Find a room for 30 people on 3 december",
+            reference_now=self.ref_now,
+        )
+        self.assertEqual(res2.status, "SUCCESS", msg=res2.error_message)
+        self.assertEqual(res2.query.date, "2026-12-03")
+        self.assertEqual(res2.query.min_capacity, 30)
+
+        # 3. Duration before date
+        res3 = process_natural_language_request(
+            "Find a room for 2 hours on 3 december at 10 AM",
+            reference_now=self.ref_now,
+        )
+        self.assertEqual(res3.status, "SUCCESS", msg=res3.error_message)
+        self.assertEqual(res3.query.date, "2026-12-03")
+        self.assertEqual(res3.query.start_time, "10:00")
+        self.assertEqual(res3.query.end_time, "12:00")
+
+    @patch("src.nlp_assistant.recommend_rooms", return_value=[])
+    def test_weekday_with_explicit_date(self, mock_rec):
+        """Phase 2E.1 Defect 2: explicit calendar date takes precedence and validates weekday."""
+        # Monday 7 December 2026 is indeed a Monday (2026-12-07)
+        res = process_natural_language_request(
+            "Find a room on monday 7 december",
+            reference_now=self.ref_now,
+        )
+        self.assertEqual(res.status, "SUCCESS", msg=res.error_message)
+        self.assertEqual(res.query.date, "2026-12-07")
+
+        # Inconsistent weekday (7 Dec 2026 is Monday, not Tuesday) -> ERROR
+        res_err = process_natural_language_request(
+            "Find a room on tuesday 7 december",
+            reference_now=self.ref_now,
+        )
+        self.assertEqual(res_err.status, "ERROR")
+        self.assertIn("does not match date", res_err.error_message.lower())
+
+    def test_incomplete_date_not_silently_treated_as_today(self):
+        """Phase 2E.1 Defect 3: incomplete ordinal day without month returns ERROR."""
+        queries = [
+            "Find a room on the 12th",
+            "Find a room on 12th",
+            "Find a room for 40 students on the 12th",
+        ]
+        for q in queries:
+            res = process_natural_language_request(q, reference_now=self.ref_now)
+            self.assertEqual(
+                res.status, "ERROR",
+                msg=f"Expected ERROR for incomplete date '{q}', got {res.status}",
+            )
+            self.assertIn("incomplete date", res.error_message.lower())
+
+    def test_unknown_building_clarification(self):
+        """Phase 2E.1 Defect 4: unknown or unmapped building returns NEEDS_CLARIFICATION."""
+        queries = [
+            "Find a room in management building",
+            "management building",
+            "Find a room in LRC",
+            "LRC",
+        ]
+        for q in queries:
+            res = process_natural_language_request(q, reference_now=self.ref_now)
+            self.assertEqual(
+                res.status, "NEEDS_CLARIFICATION",
+                msg=f"Expected NEEDS_CLARIFICATION for '{q}', got {res.status}",
+            )
+            self.assertIn("unrecognized building", res.clarification_prompt.lower())
+            self.assertEqual(res.options, ["EB1", "EB2", "IM", "TB"])
+
+
 
 if __name__ == "__main__":
     unittest.main()
