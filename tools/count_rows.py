@@ -4,10 +4,9 @@ It prints:
 - Total unresolved visiting faculty entries
 - Total unique rooms in the approved inventory
 """
-import csv
 import pathlib
 
-BASE = pathlib.Path(r"C:/Users/deepa/OneDrive/Desktop/AI_project")
+BASE = pathlib.Path(__file__).resolve().parent.parent
 DATA = BASE / "data" / "processed"
 
 APPROVED = DATA / "all_timetable_entries_approved.csv"

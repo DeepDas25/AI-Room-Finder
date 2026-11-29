@@ -15,7 +15,6 @@ E. Detailed search -> room type, capacity, date, times, equipment.
 """
 
 from dataclasses import dataclass, field
-import calendar
 import datetime
 import re
 from typing import Optional, List, Dict, Any, Tuple
@@ -25,6 +24,11 @@ from src.room_recommender import (
     RecommendedRoom,
     recommend_rooms,
     VALID_CAMPUS_NODES,
+)
+from src.room_catalog import (
+    check_date_coverage,
+    check_time_coverage,
+    get_data_coverage,
 )
 
 
@@ -38,6 +42,7 @@ class NLPResponse:
     options: List[str] = field(default_factory=list)
     parsed_slots: Dict[str, Any] = field(default_factory=dict)
     error_message: Optional[str] = None
+    warnings: List[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -55,6 +60,18 @@ _BUILDING_PATTERNS = [
     ("TB", re.compile(r"\b(?:tb|tech\s+block|technology\s+block|cs\s+labs?|computer\s+science\s+labs?|byod)\b", re.IGNORECASE)),
     ("IM", re.compile(r"\b(?:im|management\s+block|institute\s+of\s+management|im\s+amphi(?:theatre)?)\b", re.IGNORECASE)),
 ]
+
+_BUILDING_STOPWORDS = {
+    "this", "here", "my", "the", "a", "an", "room", "rooms", "classroom", "classrooms",
+    "lab", "labs", "seminar", "morning", "afternoon", "evening", "night", "today",
+    "tomorrow", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
+    "sunday", "mon", "tue", "wed", "thu", "fri", "sat", "sun", "january", "february",
+    "march", "april", "may", "june", "july", "august", "september", "october",
+    "november", "december", "hours", "hour", "hrs", "hr", "mins", "minutes", "min",
+    "advance", "total", "seats", "students", "people", "capacity", "am", "pm", "now",
+    "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+    "there", "any", "some", "our", "all", "campus",
+}
 
 _NEARBY_TRIGGER_PATTERN = re.compile(
     r"\b(?:near|around|close\s+to|nearby|next\s+to|adjacent\s+to)\b",
@@ -117,10 +134,29 @@ def _check_ambiguity(text: str) -> bool:
 
 
 def _extract_buildings(text: str) -> Tuple[Optional[str], Optional[str]]:
-    """Extract (filter_building, preferred_building) from text."""
+    """Extract (filter_building, preferred_building) from text.
+
+    Special case: lowercase ``im`` (not uppercase ``IM``) is only recognised as
+    the IM building when explicitly preceded by a location preposition (in, at,
+    near, around, etc.) within 20 characters.  Without this guard, informal
+    contractions such as *"im looking for a room"* falsely trigger an IM
+    building match, whereas uppercase ``IM`` (e.g. *"room IM tomorrow"*,
+    *"IM-102 free tomorrow"*) is always recognised.
+    """
+    _IM_PREPOSITION = re.compile(
+        r"\b(?:in|at|near|around|close\s+to|next\s+to|adjacent\s+to)\s*$",
+        re.IGNORECASE,
+    )
+
     identified: List[Tuple[str, int, int]] = []
     for code, pat in _BUILDING_PATTERNS:
         for m in pat.finditer(text):
+            matched_text = m.group(0)
+            # Suppress lowercase 'im' matches that are not preceded by a preposition.
+            if code == "IM" and matched_text.lower() == "im" and matched_text != "IM":
+                preceding_20 = text[max(0, m.start() - 20):m.start()]
+                if not _IM_PREPOSITION.search(preceding_20):
+                    continue
             identified.append((code, m.start(), m.end()))
 
     if not identified:
@@ -143,23 +179,112 @@ def _extract_buildings(text: str) -> Tuple[Optional[str], Optional[str]]:
     return filter_bldg, pref_bldg
 
 
+def _check_unrecognized_building(text: str) -> Optional[str]:
+    """Detect explicitly mentioned building/venue that is not a recognized campus node.
+
+    Returns the unrecognized building name if detected, or None.
+    """
+    filter_b, pref_b = _extract_buildings(text)
+    if filter_b or pref_b:
+        return None
+    clean = text.lower()
+
+    # 1. Explicit unmapped campus venues like LRC / Library
+    lrc_match = re.search(r"\b(lrc|learning\s+resource\s+cent(?:re|er)|library)\b", clean)
+    if lrc_match:
+        token = lrc_match.group(1)
+        return "LRC" if token == "lrc" else token.title()
+
+    # 2. Named building or block: e.g. "management building", "science block", "admin building"
+    named_bldg = re.search(
+        r"\b(?!(?:this|current|my)\s+)([a-z0-9_-]+(?:\s+[a-z0-9_-]+)?\s+(?:building|block|complex))\b",
+        clean,
+    )
+    if named_bldg:
+        bldg_name = named_bldg.group(1).strip()
+        bldg_name = re.sub(r"^(?:in|at|near|around|close\s+to|next\s+to)\s+(?:the\s+)?", "", bldg_name)
+        if not any(pat.search(bldg_name) for _, pat in _BUILDING_PATTERNS):
+            return bldg_name
+
+    # 3. Preposition + candidate building token: e.g. "in LRC", "in Admin", "at Library"
+    for prep_match in re.finditer(
+        r"\b(?:in|at|near|around|close\s+to|next\s+to)\s+(?:the\s+)?([a-z0-9_:-]+)\b",
+        clean,
+    ):
+        token = prep_match.group(1)
+        if token in _BUILDING_STOPWORDS or token.isdigit():
+            continue
+        # Skip time tokens (e.g. "3pm", "9am", "10:30am", "14:00", "noon", "midnight")
+        if token in {"noon", "midnight"} or re.fullmatch(r"\d{1,2}(?::\d{2})?(?:am|pm)?", token):
+            continue
+        # Skip date fragments and ordinals (e.g. "2026-12-01", "12-01", "12th")
+        if re.fullmatch(r"\d{1,4}(?:[-/]\d{1,2}){1,2}", token) or re.fullmatch(r"\d{1,2}(?:st|nd|rd|th)", token):
+            continue
+        # Skip deictic location pronouns (e.g. "near me", "around us")
+        if token in {"me", "us"}:
+            continue
+        if not any(pat.search(token) for _, pat in _BUILDING_PATTERNS):
+            return token.upper() if len(token) <= 4 else token.title()
+
+    return None
+
+
+
 def _extract_capacity(text: str) -> int:
-    """Extract minimum capacity required. Default is 0."""
-    pat_for = re.search(
-        r"\b(?:for|capacity(?:\s+of)?|seats?|holds?|at\s+least|min(?:imum)?)\s*(\d{1,3})\b(?!\s*(?:hours?|hrs?|minutes?|mins?|am|pm|:))",
+    """Extract minimum capacity required. Default is 0.
+
+    Date expressions (ISO, DMY, and month-name dates) are stripped before
+    matching so that queries like ``"for 2026-12-01"``, ``"for 1 dec 2026"``,
+    or ``"for 15 december"`` are never misread as student capacities.
+
+    Returns:
+        int: Extracted capacity (0 if none found).
+
+    Raises:
+        ValueError: If the requested capacity is unreasonably large (> 9999).
+    """
+    _MAX_REASONABLE_CAPACITY = 9999
+    month_names_re = "|".join(_MONTHS.keys())
+    clean_for_cap = re.sub(
+        r"\b\d{4}[-/]\d{1,2}[-/]\d{1,2}\b"
+        r"|\b\d{1,2}[-/]\d{1,2}[-/]\d{2,4}\b"
+        r"|\b\d{1,2}[-/]\d{1,2}\b"
+        r"|\b(?:the\s+)?\d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?(?:" + month_names_re + r")(?:\s*,?\s*\d{4})?\b"
+        r"|\b(?:" + month_names_re + r")\s+\d{1,2}(?:st|nd|rd|th)?(?:\s*,?\s*\d{4})?\b",
+        " ",
         text,
+        flags=re.IGNORECASE,
+    )
+
+    pat_for = re.search(
+        r"\b(?:for|capacity(?:\s+of)?|seats?|holds?|at\s+least|min(?:imum)?)\s*(\d+)\b(?!\s*(?:hours?|hrs?|minutes?|mins?|am|pm|:|to\b|[-–]|[-/]\d))",
+        clean_for_cap,
         re.IGNORECASE,
     )
     if pat_for:
-        return int(pat_for.group(1))
+        val = int(pat_for.group(1))
+        if val > _MAX_REASONABLE_CAPACITY:
+            raise ValueError(
+                f"Requested capacity {val} is unreasonably large. "
+                "Campus rooms seat at most a few hundred people. "
+                "Please check the number and try again."
+            )
+        return val
 
     pat_students = re.search(
-        r"\b(\d{1,3})\s*(?:students?|people|seats?|attendees?|persons?)\b",
-        text,
+        r"\b(\d+)\s*(?:students?|people|seats?|attendees?|persons?)\b",
+        clean_for_cap,
         re.IGNORECASE,
     )
     if pat_students:
-        return int(pat_students.group(1))
+        val = int(pat_students.group(1))
+        if val > _MAX_REASONABLE_CAPACITY:
+            raise ValueError(
+                f"Requested capacity {val} is unreasonably large. "
+                "Campus rooms seat at most a few hundred people. "
+                "Please check the number and try again."
+            )
+        return val
 
     return 0
 
@@ -181,6 +306,22 @@ def _extract_equipment(text: str) -> Tuple[str, ...]:
     return tuple(found)
 
 
+def _validate_weekday_consistency(text: str, valid_date: datetime.date) -> None:
+    """Validate that any weekday explicitly mentioned in text matches the calendar date."""
+    clean_text = text.lower()
+    weekdays_re = "|".join(_WEEKDAYS.keys())
+    m = re.search(r"\b(" + weekdays_re + r")\b", clean_text)
+    if m:
+        mentioned_day = m.group(1)
+        expected_weekday = _WEEKDAYS[mentioned_day]
+        actual_weekday = valid_date.weekday()
+        if actual_weekday != expected_weekday:
+            raise ValueError(
+                f"Weekday '{mentioned_day.capitalize()}' does not match date "
+                f"'{valid_date.strftime('%Y-%m-%d')}' ({valid_date.strftime('%A')})."
+            )
+
+
 def _extract_date(text: str, ref_now: datetime.datetime) -> Tuple[str, str]:
     """Extract target date string (YYYY-MM-DD) and clean reference.
 
@@ -188,7 +329,62 @@ def _extract_date(text: str, ref_now: datetime.datetime) -> Tuple[str, str]:
         ValueError: If an explicit date in query is invalid or impossible.
     """
     clean_text = text.lower()
+    month_names_re = "|".join(_MONTHS.keys())
 
+    # 1. Check explicit calendar dates first (ISO, DMY, Month-name formats)
+    iso_pat = re.search(r"\b(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b", text)
+    if iso_pat:
+        y, m, d = int(iso_pat.group(1)), int(iso_pat.group(2)), int(iso_pat.group(3))
+        try:
+            valid_date = datetime.date(y, m, d)
+        except ValueError as exc:
+            raise ValueError(f"Invalid date '{iso_pat.group(0)}': {exc}")
+        _validate_weekday_consistency(clean_text, valid_date)
+        return valid_date.strftime("%Y-%m-%d"), iso_pat.group(0)
+
+    dmy_pat = re.search(r"\b(\d{1,2})[-/](\d{1,2})[-/](\d{4})\b", text)
+    if dmy_pat:
+        d, m, y = int(dmy_pat.group(1)), int(dmy_pat.group(2)), int(dmy_pat.group(3))
+        try:
+            valid_date = datetime.date(y, m, d)
+        except ValueError as exc:
+            raise ValueError(f"Invalid date '{dmy_pat.group(0)}': {exc}")
+        _validate_weekday_consistency(clean_text, valid_date)
+        return valid_date.strftime("%Y-%m-%d"), dmy_pat.group(0)
+
+    month_name_pat = re.search(
+        r"\b(?:on\s+)?(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?("
+        + month_names_re
+        + r")(?:\s*,?\s*(\d{4}))?\b",
+        clean_text,
+    )
+    if month_name_pat:
+        d = int(month_name_pat.group(1))
+        m = _MONTHS[month_name_pat.group(2)]
+        y = int(month_name_pat.group(3)) if month_name_pat.group(3) else ref_now.year
+        try:
+            valid_date = datetime.date(y, m, d)
+        except ValueError as exc:
+            raise ValueError(f"Invalid date '{month_name_pat.group(0)}': {exc}")
+        _validate_weekday_consistency(clean_text, valid_date)
+        return valid_date.strftime("%Y-%m-%d"), month_name_pat.group(0)
+
+    month_first_pat = re.search(
+        r"\b(" + month_names_re + r")\s+(\d{1,2})(?:st|nd|rd|th)?(?:\s*,?\s*(\d{4}))?\b",
+        clean_text,
+    )
+    if month_first_pat:
+        m = _MONTHS[month_first_pat.group(1)]
+        d = int(month_first_pat.group(2))
+        y = int(month_first_pat.group(3)) if month_first_pat.group(3) else ref_now.year
+        try:
+            valid_date = datetime.date(y, m, d)
+        except ValueError as exc:
+            raise ValueError(f"Invalid date '{month_first_pat.group(0)}': {exc}")
+        _validate_weekday_consistency(clean_text, valid_date)
+        return valid_date.strftime("%Y-%m-%d"), month_first_pat.group(0)
+
+    # 2. Check relative date keywords (tomorrow, today, pure weekday)
     if re.search(r"\btomorrow\b", clean_text):
         target = ref_now.date() + datetime.timedelta(days=1)
         return target.strftime("%Y-%m-%d"), "tomorrow"
@@ -216,51 +412,45 @@ def _extract_date(text: str, ref_now: datetime.datetime) -> Tuple[str, str]:
         target = ref_now.date() + datetime.timedelta(days=days_ahead)
         return target.strftime("%Y-%m-%d"), weekday_pat.group(0)
 
-    iso_pat = re.search(r"\b(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b", text)
-    if iso_pat:
-        y, m, d = int(iso_pat.group(1)), int(iso_pat.group(2)), int(iso_pat.group(3))
-        try:
-            valid_date = datetime.date(y, m, d)
-        except ValueError as exc:
-            raise ValueError(f"Invalid date '{iso_pat.group(0)}': {exc}")
-        return valid_date.strftime("%Y-%m-%d"), iso_pat.group(0)
-
-    dmy_pat = re.search(r"\b(\d{1,2})[-/](\d{1,2})[-/](\d{4})\b", text)
-    if dmy_pat:
-        d, m, y = int(dmy_pat.group(1)), int(dmy_pat.group(2)), int(dmy_pat.group(3))
-        try:
-            valid_date = datetime.date(y, m, d)
-        except ValueError as exc:
-            raise ValueError(f"Invalid date '{dmy_pat.group(0)}': {exc}")
-        return valid_date.strftime("%Y-%m-%d"), dmy_pat.group(0)
-
-    month_name_pat = re.search(
-        r"\b(?:on\s+)?(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?([a-z]+)(?:\s*,?\s*(\d{4}))?\b",
+    # 3. Reject incomplete, ambiguous, or unsupported date expressions
+    unsupported_rel = re.search(
+        r"\b(?:yesterday|day\s+after\s+tomorrow|last\s+(?:week|month|year|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)|next\s+(?:week|month|year)|this\s+(?:week|month|weekend)|in\s+\d+\s+(?:days?|weeks?|months?))\b",
         clean_text,
     )
-    if month_name_pat and month_name_pat.group(2) in _MONTHS:
-        d = int(month_name_pat.group(1))
-        m = _MONTHS[month_name_pat.group(2)]
-        y = int(month_name_pat.group(3)) if month_name_pat.group(3) else ref_now.year
-        try:
-            valid_date = datetime.date(y, m, d)
-        except ValueError as exc:
-            raise ValueError(f"Invalid date '{month_name_pat.group(0)}': {exc}")
-        return valid_date.strftime("%Y-%m-%d"), month_name_pat.group(0)
+    if unsupported_rel:
+        raise ValueError(
+            f"Unsupported date expression '{unsupported_rel.group(0)}'. "
+            "Please specify a concrete date (e.g. 'today', 'tomorrow', 'Monday', or 'YYYY-MM-DD')."
+        )
 
-    month_first_pat = re.search(
-        r"\b([a-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?(?:\s*,?\s*(\d{4}))?\b",
+    unsupported_fmt = re.search(
+        r"\b\d{4}\.\d{1,2}\.\d{1,2}\b|\b\d{1,2}\.\d{1,2}\.\d{2,4}\b|\b\d{1,2}[-/]\d{1,2}[-/]\d{2}\b|\bon\s+\d{1,2}[-/]\d{1,2}\b",
         clean_text,
     )
-    if month_first_pat and month_first_pat.group(1) in _MONTHS:
-        m = _MONTHS[month_first_pat.group(1)]
-        d = int(month_first_pat.group(2))
-        y = int(month_first_pat.group(3)) if month_first_pat.group(3) else ref_now.year
-        try:
-            valid_date = datetime.date(y, m, d)
-        except ValueError as exc:
-            raise ValueError(f"Invalid date '{month_first_pat.group(0)}': {exc}")
-        return valid_date.strftime("%Y-%m-%d"), month_first_pat.group(0)
+    if unsupported_fmt:
+        raise ValueError(
+            f"Unsupported or ambiguous date format '{unsupported_fmt.group(0)}'. "
+            "Please use YYYY-MM-DD, DD/MM/YYYY, or a month name (e.g. '15 December 2026')."
+        )
+
+    incomplete_day = re.search(
+        r"\b(?:on\s+the\s+\d{1,2}(?:st|nd|rd|th)?|on\s+\d{1,2}(?:st|nd|rd|th)|the\s+\d{1,2}(?:st|nd|rd|th))\b"
+        r"(?!\s*(?:floor|sem|semester|year|block|level|grade|hours?|hrs?|minutes?|mins?))",
+        clean_text,
+    )
+    if incomplete_day:
+        raise ValueError(
+            f"Incomplete date '{incomplete_day.group(0)}': please include a month (e.g. '12 August')."
+        )
+
+    month_only = re.search(
+        r"\b(?:on|in|for)\s+(" + month_names_re + r")\b",
+        clean_text,
+    )
+    if month_only:
+        raise ValueError(
+            f"Incomplete date '{month_only.group(0)}': please include a day of the month."
+        )
 
     return ref_now.date().strftime("%Y-%m-%d"), "today"
 
@@ -305,7 +495,7 @@ def _extract_duration(text: str) -> Tuple[Optional[datetime.timedelta], bool]:
 
 
 def _parse_time_token(token: str, default_meridiem: Optional[str] = None) -> Tuple[int, int]:
-    """Parse string like '2', '2:30', '2pm', '14:00' into (hour, minute).
+    """Parse string like '2', '2:30', '2pm', '14:00', 'noon', 'midnight' into (hour, minute).
 
     Raises:
         ValueError: If time format, hour, or minute is invalid.
@@ -313,6 +503,11 @@ def _parse_time_token(token: str, default_meridiem: Optional[str] = None) -> Tup
     token = token.strip().lower()
     if not token:
         raise ValueError("Time string cannot be empty.")
+
+    if token == "noon":
+        return 12, 0
+    if token == "midnight":
+        return 0, 0
 
     meridiem = None
     if token.endswith("am"):
@@ -368,13 +563,27 @@ def _extract_times(text: str, ref_now: datetime.datetime) -> Tuple[str, str]:
     """
     clean = text.lower()
 
-    # 1. Extract and validate duration if present
-    duration_delta, explicit_duration = _extract_duration(clean)
-
-    # 2. Check for time range pattern ("from 2 to 3", "2 to 3", "from 15 to 10")
-    range_pat = re.search(
-        r"(?:from\s+)?(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\s*(?:to|–|-)\s*(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\b(?!\s*(?:students?|people|seats?|attendees?|persons?))",
+    # Remove ISO-format dates (YYYY-MM-DD and DD/MM/YYYY) from the text before
+    # attempting time-range extraction.  Without this, a query such as
+    # "Find a room on 2026-12-01 at 10 AM" is misread: the range pattern matches
+    # "2026" (as t1) and "12" (as t2), producing hour=26 which is out of range.
+    # Stripping the date string first prevents the false match.
+    clean_for_time = re.sub(
+        r"\b\d{4}[-/]\d{1,2}[-/]\d{1,2}\b"   # ISO or DD/MM/YYYY with 4-digit year
+        r"|\b\d{1,2}[-/]\d{1,2}[-/]\d{4}\b",  # DMY with 4-digit year
+        " ",
         clean,
+    )
+
+    # 1. Extract and validate duration if present
+    duration_delta, explicit_duration = _extract_duration(clean_for_time)
+
+    # 2. Check for time range pattern ("from 2 to 3", "from 11 to noon", "from noon to 2 pm")
+    # The pattern is applied to clean_for_time (date strings already removed) so
+    # hyphen-separated date components cannot be misidentified as time ranges.
+    range_pat = re.search(
+        r"(?:\bfrom\s+)?\b(noon|midnight|\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\s*(?:to|–|-)\s*(noon|midnight|\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\b(?!\s*(?:students?|people|seats?|attendees?|persons?))",
+        clean_for_time,
     )
     if range_pat:
         t1_raw = range_pat.group(1).strip()
@@ -385,7 +594,7 @@ def _extract_times(text: str, ref_now: datetime.datetime) -> Tuple[str, str]:
         t1_has_meridiem = "am" in t1_raw or "pm" in t1_raw
 
         inherited = None
-        if not t1_has_meridiem:
+        if not t1_has_meridiem and t1_raw not in ("noon", "midnight") and t2_raw not in ("noon", "midnight"):
             if t2_has_pm:
                 t1_num = int(t1_raw.split(":")[0])
                 t2_clean = t2_raw.replace("pm", "").strip()
@@ -405,14 +614,15 @@ def _extract_times(text: str, ref_now: datetime.datetime) -> Tuple[str, str]:
 
         return f"{h1:02d}:{m1:02d}", f"{h2:02d}:{m2:02d}"
 
-    # 3. Check for single start time with "at" or explicit time formatting
+    # 3. Check for single start time with "at" or explicit time formatting (including noon/midnight)
+    # Applied to the original clean text so "at 10 AM" after a date still matches.
     single_at = re.search(
-        r"\bat\s+(\d{1,2}(?::\d{2})?(?:\s*(?:am|pm))?)\b(?!\s*(?:students?|people|seats?|attendees?|persons?|capacity))",
+        r"\bat\s+(noon|midnight|\d{1,2}(?::\d{2})?(?:\s*(?:am|pm))?)\b(?!\s*(?:students?|people|seats?|attendees?|persons?|capacity))",
         clean,
     )
     explicit_time = re.search(
-        r"\b(\d{1,2}:\d{2}(?:\s*(?:am|pm))?|\d{1,2}\s*(?:am|pm))\b(?!\s*(?:students?|people|seats?|attendees?|persons?))",
-        clean,
+        r"\b(noon|midnight|\d{1,2}:\d{2}(?:\s*(?:am|pm))?|\d{1,2}\s*(?:am|pm))\b(?!\s*(?:students?|people|seats?|attendees?|persons?))",
+        clean_for_time,
     )
 
     time_token = None
@@ -495,6 +705,15 @@ def process_natural_language_request(
             options=sorted(list(VALID_CAMPUS_NODES)),
         )
 
+    unrecognized_bldg = _check_unrecognized_building(user_input)
+    if unrecognized_bldg:
+        return NLPResponse(
+            status="NEEDS_CLARIFICATION",
+            clarification_prompt=f"Unrecognized building '{unrecognized_bldg}'. Which building are you referring to?",
+            options=sorted(list(VALID_CAMPUS_NODES)),
+            error_message=f"Unrecognized building '{unrecognized_bldg}'.",
+        )
+
     # 1. Date extraction & validation (fail-fast, before time derivation)
     try:
         date_str, _ = _extract_date(user_input, ref_now)
@@ -520,9 +739,68 @@ def process_natural_language_request(
         )
 
     filter_bldg, pref_bldg = _extract_buildings(user_input)
-    capacity = _extract_capacity(user_input)
+    try:
+        capacity = _extract_capacity(user_input)
+    except ValueError as exc:
+        return NLPResponse(
+            status="NEEDS_CLARIFICATION",
+            clarification_prompt=str(exc),
+            error_message=str(exc),
+        )
     room_type = _extract_room_type(user_input)
     equipment = _extract_equipment(user_input)
+
+    # Guard against completely meaningless input that has no actionable content.
+    # A query with neither explicit search criteria nor any room-domain vocabulary
+    # cannot be sensibly handled; silently falling through to the current-time
+    # default would be misleading.
+    #
+    # Strategy: a query passes this guard if it contains ANY of:
+    #   (a) an explicit time, date, building, capacity, room type, or equipment, OR
+    #   (b) a domain keyword that shows clear room-search intent (room, find, available,
+    #       empty, free, booking, etc.) — these queries legitimately default to now+60m.
+    #
+    # Only inputs with NEITHER criterion (pure greetings, random characters, etc.)
+    # are blocked.
+    _DOMAIN_KEYWORDS = re.compile(
+        r"\b(?:room|rooms|classroom|classrooms|lab|labs|hall|halls|venue|venues|"
+        r"find|search|look|looking|available|availability|empty|free|book|booking|"
+        r"reserve|reservation|space|spaces|now|near|nearby|around)\b",
+        re.IGNORECASE,
+    )
+    _has_explicit_time = bool(
+        re.search(r"\b(?:noon|midnight|\d{1,2}(?::\d{2})?\s*(?:am|pm)|from\s+\d|at\s+\d)\b", user_input, re.IGNORECASE)
+    )
+    _has_explicit_date = bool(
+        re.search(
+            r"\b(?:today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
+            r"mon|tue|tues|wed|thu|thurs|fri|sat|sun|\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{4}|"
+            r"january|february|march|april|may|june|july|august|september|october|november|december|"
+            r"jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\b",
+            user_input,
+            re.IGNORECASE,
+        )
+    )
+    _has_any_criterion = (
+        _has_explicit_time
+        or _has_explicit_date
+        or filter_bldg is not None
+        or pref_bldg is not None
+        or capacity > 0
+        or room_type is not None
+        or len(equipment) > 0
+        or bool(_DOMAIN_KEYWORDS.search(user_input))
+    )
+    if not _has_any_criterion:
+        return NLPResponse(
+            status="NEEDS_CLARIFICATION",
+            clarification_prompt=(
+                "I couldn't find enough information to search for a room. "
+                "Please include at least a time (e.g. 'at 10 AM', 'from 2 to 3'), "
+                "a date (e.g. 'today', 'Monday'), a building (e.g. 'in EB2'), "
+                "or a room requirement (e.g. 'for 30 students', 'with projector')."
+            ),
+        )
 
     parsed_slots = {
         "preferred_building": pref_bldg,
@@ -553,10 +831,13 @@ def process_natural_language_request(
             error_message=str(exc),
         )
 
+    # Collect data-coverage and availability-uncertainty warnings for the caller
+    nlp_warnings: List[str] = []
     try:
         recommendations = recommend_rooms(
             query=query,
             include_unmapped_buildings=include_unmapped_buildings,
+            warnings_out=nlp_warnings,
         )
     except Exception as exc:
         return NLPResponse(
@@ -566,10 +847,38 @@ def process_natural_language_request(
             error_message=f"Recommender error: {exc}",
         )
 
+    # 1. Date outside timetable coverage period
+    cov_warning = check_date_coverage(date_str)
+    if cov_warning and cov_warning not in nlp_warnings:
+        nlp_warnings.append(cov_warning)
+
+    # 2. Time slot outside timetable coverage hours (09:00–16:50)
+    time_cov_warning = check_time_coverage(start_time, end_time)
+    if time_cov_warning and time_cov_warning not in nlp_warnings:
+        nlp_warnings.append(time_cov_warning)
+
+    # 3. LRC computer labs silently excluded when include_unmapped_buildings=False
+    if not include_unmapped_buildings:
+        coverage = get_data_coverage()
+        lrc_labs = coverage["unmapped_computer_labs"]
+        if lrc_labs:
+            nlp_warnings.append(
+                f"The following computer lab(s) could not be distance-ranked and were "
+                f"excluded from results: {', '.join(lrc_labs)}. "
+                "Re-query with include_unmapped_buildings=True to include them."
+            )
+
+    # 3. Propagate deduplicated availability uncertainty warnings from recommendations
+    for rec in recommendations:
+        for w in getattr(rec, "warnings", ()):
+            if w and w not in nlp_warnings:
+                nlp_warnings.append(w)
+
     return NLPResponse(
         status="SUCCESS",
         query=query,
         recommendations=recommendations,
         parsed_slots=parsed_slots,
+        warnings=nlp_warnings,
     )
 

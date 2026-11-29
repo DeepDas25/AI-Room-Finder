@@ -1,7 +1,8 @@
 room_code,building,room_type,is_regular_classroom,is_alternate_venue,total_scheduled_slots,source_files
 AIC-004,Atal Incubation Centre (AIC),Seminar Room,False,True,3,Time_Table_Final IM V.4 from 3-Aug-26.pdf
+AIC-003,Atal Incubation Centre (AIC),Classroom,False,True,3,Time_Table_Final IM V.4 from 3-Aug-26.pdf
 BYOD,Computer Science Labs,BYOD Practical Lab (Laptop Session),False,True,23,Time Table-5th Sem (1).pdf
-EB-006 (IET),Engineering Block (EB),Classroom,False,True,3,Time_Table_Final IM V.4 from 3-Aug-26.pdf
+EB-006 (IET),Engineering Block (EB),Classroom,False,True,0,Time_Table_Final IM V.4 from 3-Aug-26.pdf
 EB1-002,Engineering Block 1 (EB-1),Lecture Hall / Classroom,True,False,18,Time Table 3rd sem.pdf
 EB1-1,Engineering Block 1 (EB-1),Lecture Hall / Classroom,False,True,7,Time Table-5th Sem (1).pdf
 EB1-101,Engineering Block 1 (EB-1),Lecture Hall / Classroom,True,True,32,"Time Table 1st Sem.pdf, Time Table-5th Sem (1).pdf"
@@ -39,6 +40,7 @@ TB-105,Technology Block (TB),Computer / Hardware Lab,False,True,24,"Time Table 3
 TB-106,Technology Block (TB),Computer / Hardware Lab,False,True,30,"Time Table 1st Sem.pdf, Time Table 3rd sem.pdf"
 TB-107,Technology Block (TB),Classroom / Lab,True,False,19,Time Table 3rd sem.pdf
 TB-109,Technology Block (TB),Classroom / Lab,True,True,26,"Time Table 3rd sem.pdf, Time Table-5th Sem (1).pdf"
+TB-110,Technology Block (TB),Classroom / Lab,False,True,1,Time Table-5th Sem (1).pdf
 TB-112,Technology Block (TB),Computer / Hardware Lab,False,True,2,Time Table 3rd sem.pdf
 TB-114,Technology Block (TB),Classroom / Lab,False,True,33,Time Table-5th Sem (1).pdf
 Unassigned,Unassigned,Self-study Coding Hours,False,True,9,Time Table-5th Sem (1).pdf

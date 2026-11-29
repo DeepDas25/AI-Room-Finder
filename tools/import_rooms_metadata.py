@@ -18,7 +18,6 @@ import datetime
 import pathlib
 import shutil
 import sqlite3
-import sys
 
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"

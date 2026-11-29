@@ -12,13 +12,21 @@ to the project root.
 import csv
 import pathlib
 import sqlite3
+import sys
+from typing import Optional
 
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DB_PATH = PROJECT_ROOT / "data" / "room_finder.db"
 OUTPUT_CSV = PROJECT_ROOT / "data" / "rooms_metadata_template.csv"
 
-def export_rooms_template() -> None:
-    conn = sqlite3.connect(str(DB_PATH))
+def export_rooms_template(
+    output_path: Optional[pathlib.Path] = None,
+    db_path: Optional[pathlib.Path] = None,
+) -> None:
+    target_db = db_path if db_path is not None else DB_PATH
+    target_out = output_path if output_path is not None else OUTPUT_CSV
+
+    conn = sqlite3.connect(str(target_db))
     conn.row_factory = sqlite3.Row
     cur = conn.cursor()
     cur.execute("SELECT * FROM rooms ORDER BY room_id")
@@ -36,7 +44,7 @@ def export_rooms_template() -> None:
         "equipment",
         "notes",
     ]
-    with open(OUTPUT_CSV, "w", newline="", encoding="utf-8") as f:
+    with open(target_out, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         for row in rows:
@@ -52,8 +60,9 @@ def export_rooms_template() -> None:
                     "notes": row["notes"] if "notes" in row.keys() else "",
                 }
             )
-    print(f"Rooms metadata template written to {OUTPUT_CSV}")
+    print(f"Rooms metadata template written to {target_out}")
 
 if __name__ == "__main__":
-    export_rooms_template()
+    out_arg = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else None
+    export_rooms_template(output_path=out_arg)
 

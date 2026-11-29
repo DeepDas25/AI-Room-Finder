@@ -39,7 +39,6 @@ Reused Modules
 
 import datetime
 import pathlib
-import sqlite3
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple, Dict, Any, Set
 
@@ -47,6 +46,7 @@ from src.availability_engine import find_available_rooms
 from src.astar_search import find_shortest_route
 from src.building_mapper import get_campus_node
 from src.campus_graph import CAMPUS_BUILDINGS
+from src.room_catalog import load_room_catalog, check_room_requirements
 
 # ---------------------------------------------------------------------------
 # Database path – same convention used across the project
@@ -60,20 +60,12 @@ DB_PATH = BASE_DIR / "data" / "room_finder.db"
 VALID_CAMPUS_NODES: frozenset = frozenset(CAMPUS_BUILDINGS)  # {'EB1', 'EB2', 'TB', 'IM'}
 
 # ---------------------------------------------------------------------------
-# Physical Venue Alias Groups
-# Each tuple lists all room_number values that represent the same physical space.
-# Element [0] is the canonical display name used in recommendation results.
+# Centralized Room Metadata, Exclusions, and Physical Venue Alias Groups
 # ---------------------------------------------------------------------------
-_PHYSICAL_VENUE_ALIAS_GROUPS: Tuple[Tuple[str, ...], ...] = (
-    ("IET Amphitheatre", "EB-006 (IET)"),  # canonical first
+from src.room_metadata import (
+    PHYSICAL_VENUE_ALIAS_GROUPS as _PHYSICAL_VENUE_ALIAS_GROUPS,
+    ALIAS_TO_CANONICAL as _ALIAS_TO_CANONICAL,
 )
-
-# Maps every alias -> its canonical room_number
-_ALIAS_TO_CANONICAL: Dict[str, str] = {
-    alias: group[0]
-    for group in _PHYSICAL_VENUE_ALIAS_GROUPS
-    for alias in group
-}
 
 # Maps every alias -> frozenset of all sibling aliases (including itself)
 _ALIAS_TO_GROUP: Dict[str, frozenset] = {
@@ -81,19 +73,6 @@ _ALIAS_TO_GROUP: Dict[str, frozenset] = {
     for group in _PHYSICAL_VENUE_ALIAS_GROUPS
     for alias in group
 }
-
-# ---------------------------------------------------------------------------
-# Rooms that must never enter recommendation results regardless of metadata.
-# This mirrors the strict exclusion list maintained in csp_solver.py and the
-# database audit. Keep in sync when new invalid/alias codes are discovered.
-# ---------------------------------------------------------------------------
-_EXCLUDED_ROOM_CODES: frozenset = frozenset({
-    "EB1-1", "EB1-2", "EB2-2", "EB2-4",
-    "IET Amphi / IM Amphi",
-    "TB-102/108", "TB-102/112",
-    "TB- 109",           # Spaced alias/duplicate – excluded permanently
-    "Unassigned", "Unspecified / TBD",
-})
 
 
 # ---------------------------------------------------------------------------
@@ -173,6 +152,7 @@ class RecommendedRoom:
     equipment: str
     walking_distance: Optional[float]
     walking_route: Optional[List[str]]
+    warnings: List[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -240,57 +220,13 @@ def _validate_query(query: RecommendationQuery) -> None:
 def _load_room_metadata(db_path: pathlib.Path = DB_PATH) -> Dict[str, Dict[str, Any]]:
     """Load complete, valid room metadata records from the database.
 
-    Returns a mapping of room_number → metadata dict for all rooms that satisfy:
-    - Non-empty room_number after stripping.
-    - Room number not in the exclusion blacklist.
-    - Non-empty room_type after stripping.
-    - Non-empty equipment string after stripping.
-    - Positive integer capacity (> 0).
+    Delegates to the shared room_catalog service layer with canonical_only=False
+    to retrieve all metadata-complete room records (35 rooms).
 
-    Invalid aliases, placeholders, and rooms with missing metadata are silently
-    excluded; they must never appear in recommendation results.
+    Preserved as a wrapper function to maintain 100% backward compatibility
+    with callers and existing test suites that mock this function.
     """
-    conn = sqlite3.connect(str(db_path))
-    conn.row_factory = sqlite3.Row
-    cur = conn.cursor()
-    cur.execute("""
-        SELECT room_id, room_number, building, capacity, room_type, equipment
-        FROM rooms
-        WHERE capacity IS NOT NULL
-          AND room_type IS NOT NULL
-          AND equipment IS NOT NULL
-    """)
-    metadata: Dict[str, Dict[str, Any]] = {}
-    for row in cur.fetchall():
-        room_num = (row["room_number"] or "").strip()
-        room_type = (row["room_type"] or "").strip()
-        raw_eq = (row["equipment"] or "").strip()
-        cap = row["capacity"]
-
-        if not room_num or room_num in _EXCLUDED_ROOM_CODES:
-            continue
-        if not room_type:
-            continue
-        if not raw_eq:
-            continue
-        if not isinstance(cap, int) or cap <= 0:
-            continue
-
-        equipment_items = {eq.strip().lower() for eq in raw_eq.split(",") if eq.strip()}
-        if not equipment_items:
-            continue
-
-        metadata[room_num] = {
-            "room_number": room_num,
-            "building": row["building"],
-            "capacity": cap,
-            "room_type": room_type,
-            "equipment_raw": raw_eq,
-            "equipment_items": equipment_items,  # normalised lower-case set
-        }
-
-    conn.close()
-    return metadata
+    return load_room_catalog(canonical_only=False, db_path=db_path)
 
 
 def _meets_requirements(
@@ -301,23 +237,14 @@ def _meets_requirements(
 ) -> bool:
     """Return True if the room meets all static requirements.
 
-    - Capacity: room capacity must be >= min_capacity.
-    - Room type: if specified, must match (case-insensitive).
-    - Equipment: each requested item must appear as an individual equipment
-      entry (case-insensitive item match, not substring).
+    Delegates to check_room_requirements in the shared room_catalog service layer.
     """
-    if room_meta["capacity"] < min_capacity:
-        return False
-
-    if required_room_type is not None:
-        if room_meta["room_type"].lower() != required_room_type.strip().lower():
-            return False
-
-    for item in required_equipment:
-        if item.strip().lower() not in room_meta["equipment_items"]:
-            return False
-
-    return True
+    return check_room_requirements(
+        room=room_meta,
+        min_capacity=min_capacity,
+        required_room_type=required_room_type,
+        required_equipment=required_equipment,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -328,6 +255,7 @@ def recommend_rooms(
     query: RecommendationQuery,
     include_unmapped_buildings: bool = False,
     db_path: pathlib.Path = DB_PATH,
+    warnings_out: Optional[List[str]] = None,
 ) -> List[RecommendedRoom]:
     """Find and rank available rooms for a given recommendation query.
 
@@ -385,7 +313,17 @@ def recommend_rooms(
         start_time_str=query.start_time,
         end_time_str=query.end_time,
         min_capacity=0,  # capacity pre-filter done below after metadata enrichment
+        db_path=db_path,
     )
+    slot_warnings: List[str] = []
+    for r in available:
+        w = r.get("warning")
+        if w and w not in slot_warnings:
+            slot_warnings.append(w)
+    if warnings_out is not None:
+        for w in slot_warnings:
+            if w and w not in warnings_out:
+                warnings_out.append(w)
     raw_available_numbers: Set[str] = {r["room_number"] for r in available}
 
     # Step B2: Cross-alias conflict detection
@@ -460,6 +398,7 @@ def recommend_rooms(
                 equipment=room_meta["equipment_raw"],
                 walking_distance=dist,
                 walking_route=route,
+                warnings=list(slot_warnings),
             ))
         else:
             # Unmapped room: never invent distance or route
@@ -472,6 +411,7 @@ def recommend_rooms(
                 equipment=room_meta["equipment_raw"],
                 walking_distance=None,
                 walking_route=None,
+                warnings=list(slot_warnings),
             ))
 
     # Step G: Deterministic ranking
