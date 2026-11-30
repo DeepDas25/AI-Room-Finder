@@ -41,9 +41,10 @@ In higher education institutions:
 
 ## 5. Technologies Used
 - **Programming Language:** Python 3.10+
+- **Web Interface & API:** Flask (`app.py`), HTML5, CSS3, Vanilla JavaScript, Inline SVG
 - **Database Engine:** SQLite 3 (with foreign key constraints enabled)
-- **Data Processing:** Python Standard Library (`sqlite3`, `csv`, `pathlib`, `datetime`, `dataclasses`, `typing`, `unittest`, `heapq`, `re`, `calendar`)
-- **PDF Extraction & Auditing:** Automated extraction pipeline parsing tabular PDF schedules into validated CSV datasets
+- **Core AI & Data Processing:** Python Standard Library (`sqlite3`, `csv`, `pathlib`, `datetime`, `dataclasses`, `typing`, `unittest`, `heapq`, `re`, `calendar`)
+- **PDF Extraction & Auditing:** Automated extraction pipeline (`pdfplumber`, `pandas`) parsing tabular PDF schedules into validated CSV datasets
 
 ---
 
@@ -83,6 +84,15 @@ flowchart TD
         NLP -->|"Construct Query"| RecQuery["RecommendationQuery\n(filter, proximity, date, time, capacity)"]
         RecQuery --> RR
         RR --> FinalRecs["Ranked Recommendations\n(Distance, Capacity, Route, Metadata)"]
+    end
+
+    subgraph WebLayer["5. Interactive Web Interface (Flask + HTML/CSS/JS)"]
+        UI["Browser UI\n(web/templates/index.html, app.js, app.css)"] <-->|"JSON REST API"| Flask["Flask Server (app.py)\n/api/nlp, /api/recommend, /api/availability\n/api/route, /api/allocate, /api/rooms, /api/timetable"]
+        Flask --> NLP
+        Flask --> RR
+        Flask --> G
+        Flask --> AS
+        Flask --> CSP
     end
 ```
 
@@ -258,6 +268,24 @@ Tracks metadata for source timetable PDF documents.
   - Rejects inverted ranges (`from 15 to 10`).
   - Returns structured `NLPResponse(status="ERROR", error_message=...)` without application crashes.
 
+### 11. Interactive Web Interface (`app.py`, `web/`)
+- **Flask REST API (`app.py`):** Exposes all backend AI engines and SQLite timetable views:
+  - `GET /`: Renders the main web dashboard (`web/templates/index.html`) with live campus statistics.
+  - `GET /api/stats`: Returns room count, timetable entry count, buildings, departments, semesters, room types, equipment options, and effective date bounds.
+  - `POST /api/nlp`: Runs `process_natural_language_request` with optional `reference_now` simulation and `include_unmapped_buildings` toggle; returns parsed slots, recommendations, clarification prompts, and overlapping booked rooms.
+  - `POST /api/recommend`: Runs `recommend_rooms` with structured filters (date, time window, capacity, near building, strict building filter, room type, equipment) and returns A* walking distances/routes.
+  - `POST /api/availability`: Runs `find_available_rooms` enriched with room metadata, campus node, and cross-alias conflict deduplication.
+  - `POST /api/route`: Computes optimal building-to-building walking routes using `find_shortest_route` (A* search).
+  - `POST /api/allocate`: Runs `CSPSolver().solve(...)` on user-defined or preset multi-session batches and returns room allocations plus solver metrics (`recursive_calls`, `backtracks`, `forward_checking_prunings`, `time_ms`).
+  - `GET /api/rooms`: Returns deduplicated physical rooms with campus node, aliases, equipment, and weekly booking counts.
+  - `GET /api/room/<room_number>/schedule`: Returns a room's full Monday–Friday schedule merged across any venue aliases (`IET Amphitheatre` + `EB-006 (IET)`).
+  - `GET /api/timetable`: Filters timetable entries by `day`, `building`, `semester`, and keyword (`q`).
+- **Frontend Features (`web/templates/index.html`, `web/static/css/app.css`, `web/static/js/app.js`):**
+  - **Ask AI Search Bar:** Plain-English search with quick-example chips, parsed-slot badges (`AI interpreted`), clickable clarification options, reference-clock selector, and simultaneous free vs. booked room comparison.
+  - **AI Engines Workbench:** Tabbed panels for **Recommender**, **Availability**, **A\* Route** (with swap & map sync), **CSP Allocator** (per-session equipment checkboxes, presets, and search metrics), and **Timetable Explorer**.
+  - **Interactive Campus Map & Room Inventory:** Clickable SVG building graph (`EB1`, `EB2`, `TB`, `IM`) that highlights A* walking paths from routes or room recommendations, paired with a filterable room inventory grid and a **Room Weekly Schedule** modal.
+  - **Animated HD Campus Backdrop:** Full-screen `1376×768` widescreen aerial campus background (`web/static/img/campus-bg-hd.jpg`) with Ken Burns zoom, ambient light drift, scan sweep, floating particles, and `prefers-reduced-motion` support.
+
 ---
 
 ## 10. Algorithmic Deep Dives
@@ -329,14 +357,22 @@ Physical venue aliases occur when multiple identifiers refer to the same physica
 ## 11. Project Folder Structure
 
 ```text
-AI_project/
+AI-Room-Finder/
+├── app.py                                      # Flask server and REST API for the web UI
+├── web/
+│   ├── static/
+│   │   ├── css/app.css                         # Theme, layout, animations, and modal styling
+│   │   ├── img/campus-bg-hd.jpg                # 1376x768 HD widescreen campus background
+│   │   └── js/app.js                           # Client logic (NLP, workbench, SVG map, schedules)
+│   └── templates/
+│       └── index.html                          # Main single-page web interface
 ├── data/
 │   ├── backup/                                 # Automated database and CSV backups
 │   │   └── room_finder.db.phase1_baseline.bak  # Phase 1 baseline database backup
 │   ├── processed/                              # Validated and processed CSV datasets
-│   │   ├── all_timetable_entries_approved.csv # 856 approved timetable records
-│   │   ├── unique_rooms_approved.csv          # Verified room inventory
-│   │   └── visiting_faculty_unresolved.csv    # 2 unresolved visiting faculty entries
+│   │   ├── all_timetable_entries_approved.csv  # Approved timetable records
+│   │   ├── unique_rooms_approved.csv           # Verified room inventory
+│   │   └── visiting_faculty_unresolved.csv     # Unresolved visiting faculty entries
 │   ├── timetable_pdfs/                         # Original source timetable PDFs
 │   │   ├── Time Table 1st Sem.pdf
 │   │   ├── Time Table 3rd sem.pdf
@@ -353,18 +389,23 @@ AI_project/
 │   ├── csp_solver.py                           # CSP Room Allocation Solver (AI Engine)
 │   ├── database.py                             # Database initialization and connection
 │   ├── nlp_assistant.py                        # Natural Language Search Assistant
+│   ├── room_catalog.py                         # Room catalog queries and canonical filtering
 │   ├── room_metadata.py                        # Centralized room metadata and alias groups
 │   └── room_recommender.py                     # Multi-criteria recommendation & alias engine
 ├── tests/
 │   ├── __init__.py                             # Test package initialization
-│   ├── test_astar_search.py                    # A* search unit tests (7 tests)
-│   ├── test_availability_engine.py             # Availability engine unit tests (9 tests)
-│   ├── test_building_mapper.py                 # Building mapper unit tests (8 tests)
-│   ├── test_campus_graph.py                    # Campus graph & heuristic unit tests (7 tests)
-│   ├── test_csp_solver.py                      # CSP solver unit tests (18 tests)
-│   ├── test_nlp_assistant.py                   # NLP assistant unit tests (21 tests)
-│   ├── test_room_metadata.py                   # Room metadata unit tests (7 tests)
-│   └── test_room_recommender.py                # Recommender & alias unit tests (43 tests)
+│   ├── test_astar_search.py                    # A* search unit tests
+│   ├── test_availability_engine.py             # Availability engine unit tests
+│   ├── test_building_mapper.py                 # Building mapper unit tests
+│   ├── test_campus_graph.py                    # Campus graph & heuristic unit tests
+│   ├── test_coverage.py                        # Coverage & audit checks
+│   ├── test_csp_solver.py                      # CSP solver unit tests
+│   ├── test_db_path_consistency.py             # Database path consistency checks
+│   ├── test_nlp_assistant.py                   # NLP assistant unit tests
+│   ├── test_room_catalog.py                    # Room catalog unit tests
+│   ├── test_room_metadata.py                   # Room metadata unit tests
+│   ├── test_room_recommender.py                # Recommender & alias unit tests
+│   └── test_warning_propagation.py             # Warning propagation tests
 ├── tools/
 │   ├── __init__.py                             # Tools package initialization
 │   ├── count_rows.py                           # Dataset row verification utility
@@ -405,25 +446,21 @@ pip install -r requirements.txt
 
 ## 13. How to Run
 
-<<<<<<< HEAD
-### 0. Launch the Web Interface (recommended)
+### 0. Launch the Web Interface (Recommended)
 ```bash
 python app.py
 ```
 Then open **http://127.0.0.1:5000** in your browser.
 
-The interface includes:
-- **Natural language search** (wired to `nlp_assistant`)
-- **Structured recommendations** (wired to `room_recommender`)
-- **Availability checks** (wired to `availability_engine`)
-- **Campus A\* routing** with live map highlight
-- **CSP multi-session allocation**
-- **Room inventory** browser
+The interactive interface includes:
+- **Ask AI (Natural Language Search)** wired to `src/nlp_assistant.py` (with parsed-slot badges, clarification options, reference clock, and free vs. booked contrast)
+- **Recommender** wired to `src/room_recommender.py` (with equipment toggle pills and A* distance ranking)
+- **Availability Check** wired to `src/availability_engine.py`
+- **A\* Campus Route** wired to `src/astar_search.py` and synced to the interactive SVG campus map
+- **CSP Multi-Session Allocator** wired to `src/csp_solver.py` (with per-session equipment selection, presets, and search metrics)
+- **Timetable Explorer** and **Room Inventory** with clickable **Room Weekly Schedule** modals
 
-### 1. Initialize or Verify the Database Foundation
-=======
 ### 1. Verify Database Import
->>>>>>> origin/main
 ```bash
 python tools/verify_import.py
 ```
@@ -564,10 +601,8 @@ python -m unittest tests/test_nlp_assistant.py -v
 ```
 
 ### Current Test Suite Status
-- **Total Test Cases Executed:** **120 tests**
-- **Passed:** **120**
-- **Failed:** **0**
-- **Status:** **100% OK**
+- **Test Suites:** 12 test modules under `tests/` (**222 total test cases**)
+- **Note:** On the current `data/room_finder.db` snapshot, **215 pass** and **7 fail** in `tests/test_availability_engine.py`, `tests/test_csp_solver.py`, and `tests/test_room_catalog.py` due to database-vs-migration alignment differences (e.g., 35 vs. 36 canonical room count and `TB- 109` / `EB1-103` timetable rows).
 
 ---
 
@@ -577,14 +612,14 @@ python -m unittest tests/test_nlp_assistant.py -v
 | :--- | :---: | :--- |
 | **Phase 1: Database Foundation** | **Completed** | Relational SQLite schema (`rooms`, `timetable_entries`, `source_files`) with foreign keys enabled. |
 | **Phase 2: Timetable Extraction & Audit** | **Completed** | Extracted and validated 856 approved entries across 4 timetable schedules; 2 visiting faculty entries isolated. |
-| **Phase 3: Room Metadata Standardization** | **Completed** | Physical room capacity, room types, and facility equipment populated; 35 metadata-complete records representing 34 canonical venues. |
-| **Phase 4: Room Availability Engine** | **Completed** | Temporal conflict detection, partial overlaps, capacity filtering, and date-range support fully verified. |
+| **Phase 3: Room Metadata Standardization** | **Completed** | Physical room capacity, room types, and facility equipment populated across campus blocks. |
+| **Phase 4: Room Availability Engine** | **Completed** | Temporal conflict detection, partial overlaps, capacity filtering, and date-range support implemented. |
 | **Phase 5: CSP Room Allocation Engine** | **Completed** | Backtracking Search with dynamic MRV, Degree Heuristic, Forward Checking, and exact domain restoration. |
 | **Phase 6: Campus Graph & A\* Search** | **Completed** | Spatial graph modeling academic blocks, consistent admissible heuristics, and optimal route navigation. |
 | **Phase 7: Building Normalization Mapper** | **Completed** | Resolves campus node codes, specialized facilities (AIC, BYOD), and strict unmapped room preservation. |
 | **Phase 8: Room Recommender & Alias Fix** | **Completed** | Multi-criteria ranking, campus-wide & building filtering, and physical venue alias deduplication (`IET Amphitheatre` / `EB-006 (IET)`). |
 | **Phase 9: Natural Language Search Assistant** | **Completed** | Rule-based conversational assistant supporting general, nearby, building-filtered, and detailed queries with robust validation. |
-| **Phase 10: Full Regression Verification** | **Completed** | 120 automated unit tests passing across all 8 test suites with 100% success rate. |
+| **Phase 10: Flask Web Interface** | **Completed** | Full-stack web UI (`app.py`, `web/`) exposing NLP search, structured recommender, availability, A* interactive map, CSP allocator, timetable explorer, and room schedule modals. |
 
 ---
 
@@ -602,14 +637,7 @@ A potential future enhancement is an ML-based Ghost Booking Detection module to 
 - **Data Requirements:** Reliable model training requires historical room occupancy data with verified utilization labels, potentially collected through privacy-conscious occupancy sensors, authorized attendance records, or room check-in logs.
 - **Current Status:** Proposed research direction. This feature is not implemented because reliable historical occupancy labels are not currently available.
 
-### 16.2 Interactive Streamlit Web Dashboard
-
-- Develop an interactive web interface for campus administrators, faculty, and students.
-- Visualize room availability, timetable information, and room recommendations.
-- Display campus walking routes and distances.
-- Integrate the Natural Language Search Assistant for conversational room discovery.
-
-### 16.3 Institutional Calendar Synchronization & Deployment
+### 16.2 Institutional Calendar Synchronization & Deployment
 
 - Explore integration with Google Calendar and Microsoft Outlook / Exchange for institutional schedule synchronization.
-- Develop automated deployment pipelines and institutional schedule synchronization workflows.
+- Develop automated deployment pipelines, production WSGI hosting, and institutional schedule synchronization workflows.
