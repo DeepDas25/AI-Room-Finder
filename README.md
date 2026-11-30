@@ -336,9 +336,9 @@ The A* search algorithm computes the optimal walking path and distance between c
   - $h(n)$: Admissible heuristic $h(n) = 5 \times \text{min\textunderscore hops}(n, \text{goal})$, guaranteeing that $h(n) \le h^\ast(n)$ for all pairs.
 - **Consistency (Monotonicity):** For any edge $(u, v)$ with weight $w(u, v)$:
 
-  $$
-  h(u) \le w(u, v) + h(v)
-  $$
+  
+  h(u) = f)u) + g(u)
+  
 
   Ensuring no re-expansion of previously closed nodes.
 - **Priority Queue:** Implemented via Python's `heapq` with entry tuple `(f_score, g_score, current_node, path)`.
